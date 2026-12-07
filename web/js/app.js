@@ -493,7 +493,7 @@ function renderPills() {
   const idx = (e.engine || {}).index || {};
   let eng;
   if (e.error) eng = `<button class="pill err" data-go="data">${ic('warn')}数据源有问题</button>`;
-  else if (idx.building) eng = `<span class="pill"><span class="spin sm"></span>索引 ${idx.done || 0}/${idx.total || '?'}</span>`;
+  else if (idx.building) eng = `<span class="pill"><span class="spin sm"></span>索引 ${esc(idx.done || 0)}/${esc(idx.total || '?')}</span>`;
   else eng = '<span class="pill ok"><span class="dot"></span>数据源就绪</span>';
   const ag = st.agentMode === 'off'
     ? `<button class="pill" data-go="agent" title="到设置里接入">${ic('bot')}未接入 agent</button>`

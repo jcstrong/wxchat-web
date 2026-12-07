@@ -24,13 +24,13 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from . import VERSION
 from .config import parse_allowed_hosts
 from .errors import EngineError
-from .util import now_ts, rand_token, ts_to_str
+from .util import now_ts, parse_listen_host, rand_token, ts_to_str
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
 MAX_BODY = 1 << 20
 MIN_PASSWORD = 8  # 访问密码最短位数
 COOKIE = "wxweb_session"
-RETRY_LATER = ("not_ready", "index_failed", "busy", "copy_corrupt")
+RETRY_LATER = ("not_ready", "index_failed", "busy", "copy_corrupt", "io")
 MIME = {
     ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
     ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".ico": "image/x-icon",
@@ -363,6 +363,21 @@ def h_setup_detect(h, m, p):
     h._json({"data_dirs": engine.detect_data_dirs(), "key_files": engine.detect_key_files(), "tailscale": {"ip": ip, "host": host}})
 
 
+def _listen_target(app, body):
+    """这次要监听的地址和端口：不合法直接 400。
+    地址只接受 IPv4 字面量（L-14）。调用方把它排在所有校验的最前面，校验没过之前不改任何设置（L-13）。"""
+    given = str(body.get("listen_host") or "").strip()
+    host = given or str(app.cfg.data.get("listen_host") or "").strip() or "127.0.0.1"
+    if parse_listen_host(host) is None:
+        if given:
+            raise ApiError(400, "bad_listen_host", "监听地址需要是一个 IPv4 地址（例如 127.0.0.1）")
+        host = "127.0.0.1"  # 设置文件里存的地址不合法（被手改过）：回到只监听本机
+    port = _int(body.get("port"), _int(app.cfg.data.get("port"))) or 8797
+    if not 1024 <= port <= 65535:
+        raise ApiError(400, "bad_port", "端口需要在 1024 到 65535 之间")
+    return host, port
+
+
 @route("POST", r"/api/setup", "public")
 def h_setup(h, m, p):
     """首次设置：数据目录、密钥文件、访问密码、监听地址。要先带对设置码（S-1）。"""
@@ -377,10 +392,7 @@ def h_setup(h, m, p):
     data_dir = str(body.get("data_dir") or "").strip()
     key_file = str(body.get("key_file") or "").strip()
     my_username = str(body.get("my_username") or "").strip()
-    host = str(body.get("listen_host") or app.cfg.data.get("listen_host") or "127.0.0.1").strip()
-    port = _int(body.get("port"), _int(app.cfg.data.get("port"))) or 8797
-    if not 1024 <= port <= 65535:
-        raise ApiError(400, "bad_port", "端口需要在 1024 到 65535 之间")
+    host, port = _listen_target(app, body)
     bound = h.server.server_address
     restart = host != bound[0] or port != bound[1]
     with _SETUP_LOCK:
@@ -494,7 +506,7 @@ def h_settings_get(h, m, p):
 def h_settings_put(h, m, p):
     app = h.app
     body = h.body
-    # 先校验用不着查磁盘的两项：任何一项不合法，后面的设置都不改
+    # 先校验、后修改：任何一项不合法，内存和磁盘上的设置都原封不动（L-13）
     if "allowed_hosts" in body:
         try:
             hosts = parse_allowed_hosts(body.get("allowed_hosts"))
@@ -502,6 +514,11 @@ def h_settings_put(h, m, p):
             raise ApiError(400, "bad_host", str(e))
     if "agent_remote" in body and not isinstance(body.get("agent_remote"), bool):
         raise ApiError(400, "bad_request", "agent_remote 需要是 true 或 false")
+    restart = False
+    if "listen_host" in body or "port" in body:
+        host, port = _listen_target(app, body)
+        bound = h.server.server_address
+        restart = host != bound[0] or port != bound[1]
     if not app.demo:
         changed, err = app.apply_settings(body.get("data_dir"), body.get("key_file"), body.get("my_username"))
         if err:
@@ -512,14 +529,7 @@ def h_settings_put(h, m, p):
         app.cfg.data["allowed_hosts"] = hosts  # 允许用哪些主机名访问（Host 头校验，S-1）
     if "agent_remote" in body:
         app.cfg.data["agent"] = dict(app.cfg.data.get("agent") or {}, remote=body["agent_remote"])  # 是否允许非本机的 agent 调用（L-11）
-    restart = False
     if "listen_host" in body or "port" in body:
-        host = str(body.get("listen_host") or app.cfg.data.get("listen_host") or "127.0.0.1").strip()
-        port = _int(body.get("port"), _int(app.cfg.data.get("port"))) or 8797
-        if not 1024 <= port <= 65535:
-            raise ApiError(400, "bad_port", "端口需要在 1024 到 65535 之间")
-        bound = h.server.server_address
-        restart = host != bound[0] or port != bound[1]
         app.cfg.data["listen_host"], app.cfg.data["port"] = host, port
     app.cfg.save()
     if restart:

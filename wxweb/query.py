@@ -50,75 +50,84 @@ def _sq(v, code="bad_request", message="时间或位置编号超出范围"):
 class Queries:
     def __init__(self, engine):
         self.engine = engine
-        self._local = threading.local()
+        self._local = threading.local()  # 每个线程自己的名称编号缓存
         self._contacts = None
         self._contacts_gen = None
         self._md5_user = None
         self._stats = {}
+        # 一把锁管三件事：缓存的读写、执行查询、打开和关闭连接。
+        # 执行查询和关连接必须互斥：在别的线程正在读的时候关掉它用的连接，整个进程会段错误。
         self._lock = threading.RLock()
-        self._epoch = 0  # 解密副本被清掉或重新加载过就 +1；各线程据此丢掉自己手里的旧连接
-        self._open = set()  # 所有线程打开的连接：清除副本时要在别的线程里把它们关掉
+        self._epoch = 0  # 解密副本被清掉或重新加载过就 +1；各线程据此丢掉自己的名称缓存
+        self._conns = {}  # (库, 代次) → 连接。所有线程共用，数量不超过库文件的个数，不随网络连接数增长
 
     # ---------------------------------------------------------------- 连接
     def _conn(self, rel):
+        """取某个库的连接。调用方必须已经持有 _lock：连接由所有线程共用，同一时刻只能有一个线程在用。"""
         path = self.engine.get_db(rel)
         gen = self.engine.generation(rel)
-        conns = getattr(self._local, "conns", None)
-        if conns is None:
-            conns = self._local.conns = {}
-        epoch = self._epoch  # 读一次就够：invalidate_names() 只会让它变大
-        if getattr(self._local, "epoch", None) != epoch:
-            # 解密副本已经被清除（M-3）：本线程之前打开的连接都指向已经删掉的文件，通过它们仍能读到明文，全部关掉
-            self._close_all(conns)
-            conns = self._local.conns = {}
-            self._local.n2i = {}
-            self._local.epoch = epoch
-        for k in [k for k in conns if k[0] == rel and k[1] != gen]:
-            self._close(conns.pop(k))
-        c = conns.get((rel, gen))
+        for k in [k for k in self._conns if k[0] == rel and k[1] != gen]:
+            self._close(self._conns.pop(k))  # 这个库重新解密过：指向旧副本的连接关掉
+        c = self._conns.get((rel, gen))
         if c is None:
-            # check_same_thread=False：清除副本时要从别的线程关掉它（平时仍然只在打开它的线程里使用）
+            # check_same_thread=False：同一个连接会在不同线程里被先后使用（始终在 _lock 里，不会同时在两个线程里）
             c = sqlite3.connect(sqlite_ro_uri(path), uri=True, timeout=10, check_same_thread=False)
-            conns[(rel, gen)] = c
-            with self._lock:
-                self._open.add(c)
+            self._conns[(rel, gen)] = c
         return c
 
-    def _close(self, conn):
-        with self._lock:
-            self._open.discard(conn)
+    @staticmethod
+    def _close(conn):
         try:
             conn.close()
         except sqlite3.Error:
             pass
 
-    def _close_all(self, conns):
-        for conn in list(conns.values()):
-            self._close(conn)
-        conns.clear()
-
     def close_all(self):
-        """解密副本被清掉时调用：立刻关掉所有线程手里的连接。
-        被删掉的明文文件通过还开着的连接仍然读得到，不能等各个线程下次碰巧用到时再关。"""
+        """解密副本被清掉时调用：立刻关掉所有连接。
+        被删掉的明文文件通过还开着的连接仍然读得到，不能等下次碰巧用到时再关。
+        在 _lock 里关：正在执行的那条查询先跑完（单条查询都很短），绝不在它读的时候关。"""
         with self._lock:
-            opened = list(self._open)
-            self._open.clear()
+            opened = list(self._conns.values())
+            self._conns.clear()
             self._epoch += 1
-        for conn in opened:
-            self._close(conn)
-        conns = getattr(self._local, "conns", None)
-        if conns:
-            conns.clear()
+            for conn in opened:
+                self._close(conn)
         self._local.n2i = {}
         self._local.epoch = self._epoch
 
+    def open_count(self):
+        """现在开着的数据库连接数（自检和测试用）。"""
+        with self._lock:
+            return len(self._conns)
+
+    def _corrupt(self, rel):
+        """某个库的解密副本读不了（拷贝时微信正在写库）：关掉它的连接、丢掉副本，下次重新解密。调用方持有 _lock。"""
+        for k in [k for k in self._conns if k[0] == rel]:
+            self._close(self._conns.pop(k))
+        self.engine.invalidate(rel)
+        raise EngineError("copy_corrupt", "读到的数据库副本不完整（微信可能正在写入），请稍后重试")
+
     def _run(self, rel, sql, args=()):
-        try:
-            return self._conn(rel).execute(sql, args).fetchall()
-        except sqlite3.DatabaseError:
-            # 解密副本不完整（拷贝时微信正在写库）：丢掉副本，下次重新解密
-            self.engine.invalidate(rel)
-            raise EngineError("copy_corrupt", "读到的数据库副本不完整（微信可能正在写入），请稍后重试")
+        # 查询和出错后的善后都在 _lock 里做：别的线程不会夹在中间拿到同一个坏连接，也不会有刚开好的新连接被误关
+        with self._lock:
+            try:
+                if getattr(self._local, "epoch", None) != self._epoch:
+                    # 解密副本已经被清除：本线程缓存的名称编号作废
+                    self._local.n2i = {}
+                    self._local.epoch = self._epoch
+                return self._conn(rel).execute(sql, args).fetchall()
+            except sqlite3.ProgrammingError:
+                # 接口用错了（代码问题）：重新解密没用，副本也没坏，不丢副本
+                raise EngineError("io", "读取数据库时出错，请稍后重试")
+            except sqlite3.OperationalError as e:
+                text = str(e).lower()
+                if "unable to open" in text or "too many open files" in text or "database is locked" in text:
+                    # 打不开副本是临时的环境问题（文件数用完、被别的进程占着）：副本本身没坏，不丢副本，
+                    # 免得真实数据上每个失败的请求都触发一次重新解密
+                    raise EngineError("io", "暂时打不开数据库副本，请稍后重试")
+                self._corrupt(rel)
+            except sqlite3.DatabaseError:
+                self._corrupt(rel)
 
     # ---------------------------------------------------------------- 联系人与会话
     def contacts(self):

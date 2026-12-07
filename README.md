@@ -64,6 +64,8 @@ sh scripts/install_launchd.sh --status # 看状态、访问地址，以及还没
 sh scripts/install_launchd.sh --uninstall
 ```
 
+装成常驻服务后，日志写在运行数据目录里（`~/Library/Application Support/wxchat-web/wxchat-web.log`）。这个目录只有本人能读——首次启动的设置码会打印在日志里，不要把它挪到别的账户也能读的位置。
+
 **4.（可选）远程查看**
 
 在设置 →“访问方式”里把“允许从哪里打开”改成 **Tailscale**，服务会自动重启。之后装了 Tailscale 的手机、电脑在任何网络下都能打开页面。更详细的说明见 [远程访问](docs/remote-access.md)。

@@ -70,7 +70,7 @@ async function load(section) {
 function engineLine() {
   const engine = d.engine || {}, e = engine.engine || {}, idx = e.index || {};
   if (engine.error) return `<span class="bad">${ic('warn')} ${esc(engine.error)}</span>`;
-  if (idx.building) return `<span class="spin sm"></span> 正在建立消息索引 ${idx.done || 0} / ${idx.total || '?'}`;
+  if (idx.building) return `<span class="spin sm"></span> 正在建立消息索引 ${esc(idx.done || 0)} / ${esc(idx.total || '?')}`;
   const parts = [];
   if (e.shards) parts.push(e.shards + ' 个消息分片');
   if (e.cache_files) parts.push('解密副本 ' + e.cache_files + ' 个文件' + (e.cache_bytes ? '（' + fmtSize(e.cache_bytes) + '）' : ''));

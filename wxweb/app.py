@@ -19,6 +19,7 @@ ERROR_TITLE = {
     "bad_key": "密钥和数据库对不上", "missing_db": "找不到数据库文件", "no_shard": "没有找到消息数据库",
     "index_failed": "消息索引没建起来", "copy_corrupt": "读到的数据不完整，请重试", "io": "读取数据时出错",
     "bad_cursor": "翻页位置无效", "bad_request": "请求有误", "not_found": "没有找到", "busy": "请稍等",
+    "bad_listen_host": "监听地址无效",
 }
 STOPIF = (KeyboardInterrupt, SystemExit)
 

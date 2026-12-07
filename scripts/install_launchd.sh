@@ -8,14 +8,16 @@
 # 可以用环境变量调整：
 #   PYTHON=/path/to/python3   用哪个 Python（默认 /usr/bin/python3）
 #   WXWEB_PORT=8797           端口（只影响第一次运行；之后以网页设置里的为准）
+#
+# 运行数据（配置、解密缓存、问答历史）和日志都放在 ~/Library/Application Support/wxchat-web 下面，
+# 这个目录只有本人能读：首次启动的设置码会打印在日志里，不能放到别的账户也能读的位置。
 set -u
 
 REPO=$(cd "$(dirname "$0")/.." && pwd -P)
 LABEL=com.wxchat-web
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 DATA_DIR="$HOME/Library/Application Support/wxchat-web"
-LOG_DIR="$HOME/Library/Logs"
-LOG="$LOG_DIR/wxchat-web.log"
+LOG="$DATA_DIR/wxchat-web.log"
 PYTHON=${PYTHON:-/usr/bin/python3}
 PORT=${WXWEB_PORT:-8797}
 DOMAIN="gui/$(id -u)"
@@ -82,8 +84,11 @@ PY
 [ -f "$REPO/server.py" ] || die "没有找到 server.py，请在本项目目录里运行这个脚本"
 ( cd "$REPO" && "$PYTHON" -c "import wxweb" ) || die "程序文件不完整，无法导入 wxweb"
 
-mkdir -p "$HOME/Library/LaunchAgents" "$DATA_DIR" "$LOG_DIR"
+mkdir -p "$HOME/Library/LaunchAgents" "$DATA_DIR"
 chmod 700 "$DATA_DIR"
+# 之前的老版本把日志放在 ~/Library/Logs 下（同机别的账户可读，里面有设置码）：移过来
+[ -f "$HOME/Library/Logs/wxchat-web.log" ] && ! [ -f "$LOG" ] && mv "$HOME/Library/Logs/wxchat-web.log" "$LOG"
+[ -f "$LOG" ] && chmod 600 "$LOG"
 
 cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

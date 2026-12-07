@@ -170,7 +170,8 @@ function actsHtml(res) {
     const n = (res.contact && res.contact.name) || '';
     if (n) acts = [{ label: '看看 TA 发过的文件', text: n + '发过的文件' }, { label: '最近一个月的聊天记录', text: '最近一个月和' + n + '的聊天记录' }];
   }
-  return acts.map(a => a.text === '__connect__'
+  // 服务端给了 null 也不让整张卡片报错（L-18）
+  return acts.filter(a => a && typeof a === 'object').map(a => a.text === '__connect__'
     ? `<button class="chip" data-act="connect">${ic('bot')}${esc(a.label)}</button>`
     : `<button class="chip" data-ask="${esc(a.text)}">${esc(a.label)}</button>`).join('');
 }

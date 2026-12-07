@@ -15,7 +15,7 @@ import time
 from . import demo, wcdb
 from .decoder import ContentDecoder
 from .errors import EngineError
-from .util import ensure_dir_private, short_path, sqlite_ro_uri, wipe_dir
+from .util import ensure_dir_private, parse_listen_host, short_path, sqlite_ro_uri, wipe_dir
 
 TABLE_RE = re.compile(r"^Msg_[0-9a-f]{32}$")
 _SHARD_RE = re.compile(r"message_(\d+)\.db$")
@@ -78,6 +78,7 @@ def detect_key_files():
 
 def detect_tailscale():
     """返回 (tailscale IPv4, MagicDNS 主机名)；没装或没联网返回 (None, None)。"""
+    import json
     import subprocess
 
     cli = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
@@ -86,17 +87,20 @@ def detect_tailscale():
         r = subprocess.run([cli, "ip", "-4"], capture_output=True, text=True, timeout=4)
         line = (r.stdout or "").strip().splitlines()
         if r.returncode == 0 and line:
-            ip = line[0].strip()
+            # 只认 IPv4 字面量：命令输出异常时，不给页面一个能拼进跳转地址的字符串（L-14）
+            ip = parse_listen_host(line[0])
         r = subprocess.run([cli, "status", "--json"], capture_output=True, text=True, timeout=6)
         if r.returncode == 0:
-            import json
-
             st = json.loads(r.stdout or "{}")
-            self_dns = (st.get("Self") or {}).get("DNSName") or ""
-            magic = (st.get("MagicDNSSuffix") or "")
-            if self_dns and magic:
-                host = self_dns.rstrip(".") if self_dns.rstrip(".").endswith(magic) else self_dns.split(".")[0] + "." + magic
-    except (OSError, ValueError, subprocess.SubprocessError):
+            if isinstance(st, dict):
+                me, magic = st.get("Self"), st.get("MagicDNSSuffix")
+                dns = me.get("DNSName") if isinstance(me, dict) else ""
+                # 命令输出的域名可能带结尾的点：去掉，拼出来的主机名不带点
+                magic = magic.rstrip(".") if isinstance(magic, str) else ""
+                name = dns.rstrip(".") if isinstance(dns, str) else ""
+                if name and magic:
+                    host = name if name.endswith(magic) else name.split(".")[0] + "." + magic
+    except (OSError, ValueError, AttributeError, TypeError, subprocess.SubprocessError):
         pass
     return ip, host
 
@@ -315,10 +319,13 @@ class RealEngine(BaseEngine):
         if not wait:
             return False
         if done is None:
-            # 别的线程正在建：等一会儿再看结果
+            # 别的线程正在建：每秒看一次结果。建完了但没成功就立刻报错，不再空等到超时（L-18）
             for _ in range(240):
-                if self._ready.is_set() and not self._building:
-                    return True
+                with self._lock:
+                    if not self._building:
+                        if self._ready.is_set():
+                            return True
+                        break
                 time.sleep(1)
         elif done.wait(240):
             with self._lock:

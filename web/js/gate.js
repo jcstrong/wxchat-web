@@ -4,10 +4,12 @@ import { api } from './api.js';
 
 const DEFAULT_PORT = 8797;  // 实际以服务端报告的为准（status.port）
 const portOf = status => Number(status && status.port) || DEFAULT_PORT;
+const IPV4 = /^(\d{1,3}\.){3}\d{1,3}$/;  // 监听地址和跳转地址里的主机只认 IPv4 字面量
 
 /* ------------------------------------------------------------ 监听范围 */
 export function listenOptions(ts, port) {
-  const ip = (ts && ts.ip) || '', host = (ts && ts.host) || '';
+  // 探测到的 Tailscale 地址不是 IPv4 字面量（命令输出异常）时，当作没检测到，不把它做成能选、能跳转的地址（L-14）
+  const raw = (ts && ts.ip) || '', ip = IPV4.test(raw) ? raw : '', host = (ts && ts.host) || '';
   const opts = [{ v: '127.0.0.1', t: '仅本机', d: '只能在这台电脑的浏览器里打开。' }];
   if (ip) {
     const urls = ['http://' + ip + ':' + port + '/'].concat(host ? ['http://' + host + ':' + port + '/'] : []);
@@ -51,8 +53,14 @@ export function lockoutNote(host) {
 }
 
 export function accessUrl(host, port) {
-  const h = !host || host === '0.0.0.0' || host === '::' ? location.hostname : host;
-  return 'http://' + h + ':' + port + '/';
+  // 主机只接受 IPv4 地址，其余（没填、0.0.0.0、::）都用当前页面的主机名；再用 URL 解析一遍，确保得到的是一个 http 网页地址
+  const h = IPV4.test(host || '') && host !== '0.0.0.0' ? host : location.hostname;
+  try {
+    const u = new URL('http://' + h + ':' + (parseInt(port, 10) || DEFAULT_PORT) + '/');
+    return u.origin.indexOf('http://') === 0 ? u.href : '';
+  } catch (e) {
+    return '';  // 当前页面的主机名拼不出地址（几乎不会发生）：调用方按“没有地址”处理
+  }
 }
 
 /* ------------------------------------------------------------ 重启等待页 */
@@ -102,7 +110,7 @@ export function showSetup(root, status, done) {
   if (status.demo) {
     const m = /[?&]code=([^&]+)/.exec(location.search);
     const go = /[?&]go=1/.test(location.search);  // 再带 go=1：设置码验证通过后直接进入第二步
-    if (m) st.code = decodeURIComponent(m[1]).trim();
+    if (m) st.code = (new URLSearchParams(location.search).get('code') || '').trim();  // 地址里的 % 序列残缺时 URLSearchParams 不会抛异常（L-18）
     if (m && go) st.autoGo = true;
   }
   const box = document.createElement('div');

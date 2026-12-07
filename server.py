@@ -6,7 +6,7 @@
     python3 server.py --demo             演示模式：虚构数据，不用配置、不用登录
     python3 server.py --port 9000        指定端口；--listen 指定监听地址（默认 127.0.0.1）
 
-只依赖 Python 3.8+ 的标准库。可选：python3 -m pip install --user zstandard
+只依赖 Python 3.9 或更新版本的标准库。可选：python3 -m pip install --user zstandard
 （装了才能读出文件名、链接标题这类被压缩存储的内容）。
 """
 import argparse
@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from wxweb import VERSION, engine, httpd  # noqa: E402
 from wxweb.app import App  # noqa: E402
+from wxweb.util import parse_listen_host  # noqa: E402
 
 
 def lan_ip():
@@ -53,7 +54,8 @@ def main():
         print("启动失败：%s: %s" % (type(e).__name__, e), file=sys.stderr)
         return 1
     app.quiet = args.quiet
-    host = args.host or app.cfg.data.get("listen_host") or "127.0.0.1"
+    # 设置文件里的监听地址只认 IPv4 字面量；被手改成别的值时回到只监听本机，免得作为常驻服务时反复启动失败（L-14）
+    host = args.host or parse_listen_host(app.cfg.data.get("listen_host")) or "127.0.0.1"
     port = args.port or int(app.cfg.data.get("port") or 8797)
     app.bind(host, port)  # 命令行参数只是这次启动的临时覆盖，不写进设置
     try:

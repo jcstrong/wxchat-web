@@ -3,6 +3,7 @@
 import base64
 import datetime
 import hashlib
+import ipaddress
 import json
 import os
 import secrets
@@ -100,6 +101,15 @@ def sqlite_ro_uri(path):
     """sqlite3.connect(uri=True) 用的只读 URI。路径按 URL 规则转义，
     运行目录里有空格、中文或 ? # % 时也不会打开错的文件（L-12）。"""
     return "file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro&immutable=1"
+
+
+def parse_listen_host(value):
+    """监听地址只接受 IPv4 字面量（127.0.0.1、0.0.0.0、Tailscale 的地址等）。
+    返回规范写法；不是 IPv4 地址就返回 None。服务只按 IPv4 监听，别把主机名或任意字符串拿去绑定、拿去拼跳转地址（L-14）。"""
+    try:
+        return str(ipaddress.IPv4Address(str(value or "").strip()))
+    except ValueError:
+        return None
 
 
 def wipe_dir(path):

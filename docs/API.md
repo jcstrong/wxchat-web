@@ -25,7 +25,7 @@
 {"error": {"code": "bad_password", "message": "密码不对"}}
 ```
 
-常见的 `code`：`unauthorized`（未登录或令牌无效）、`forbidden`（缺少请求头）、`not_found`、`bad_request`、`too_large`（请求体超过 1 MiB）、`busy`、`locked`（登录尝试过多）、`bad_setup_code`、`bad_host`、`already_setup`、`not_setup`、`remote_disabled`，以及数据源相关的 `not_configured`、`data_dir`、`key_file`、`bad_key`、`missing_db`、`no_shard`、`index_failed`、`copy_corrupt`、`io`。带 `Retry-After` 语义的那几个（`not_ready`、`index_failed`、`busy`、`copy_corrupt`）返回 503，可以稍后重试。
+常见的 `code`：`unauthorized`（未登录或令牌无效）、`forbidden`（缺少请求头）、`not_found`、`bad_request`、`too_large`（请求体超过 1 MiB）、`busy`、`locked`（登录尝试过多）、`bad_setup_code`、`bad_host`、`bad_listen_host`、`bad_port`、`already_setup`、`not_setup`、`remote_disabled`，以及数据源相关的 `not_configured`、`data_dir`、`key_file`、`bad_key`、`missing_db`、`no_shard`、`index_failed`、`copy_corrupt`、`io`。带 `Retry-After` 语义的那几个（`not_ready`、`index_failed`、`busy`、`copy_corrupt`、`io`）返回 503，可以稍后重试（`io` 是暂时打不开数据库副本）。登录请求排队过多时也返回 `busy`，但状态码是 429。
 
 **时间**：`ts` 是 Unix 秒；`time` 是 `YYYY-MM-DD HH:MM:SS`，按服务端所在时区。
 
@@ -66,7 +66,7 @@
 
 - `data_dir`：微信 4.x 的账号目录（其下有 `db_storage`），也可以直接指到 `db_storage`。
 - `key_file`：`wechat-passphrase.json`，或内容是 64 位十六进制的文本文件。
-- `listen_host`：`127.0.0.1`（仅本机）、某个网卡的 IP（例如 Tailscale 的地址）或 `0.0.0.0`（局域网）。
+- `listen_host`：`127.0.0.1`（仅本机）、某个网卡的 IPv4 地址（例如 Tailscale 的地址）或 `0.0.0.0`（局域网）。只接受 IPv4 地址，别的写法返回 400 `bad_listen_host`。
 - `my_username`：可留空，按账号目录名推断。
 
 响应：`{"ok": true, "restart_required": false}`，同时下发登录 Cookie。
@@ -75,7 +75,15 @@
 
 ### `POST /api/auth/login`
 
-请求：`{"password": "…"}` → `{"ok": true}` 并下发 Cookie。密码不对返回 401 `bad_password`；连续失败会逐步加长等待，超过上限返回 429 `locked`。
+请求：`{"password": "…"}` → `{"ok": true}` 并下发 Cookie。密码不对返回 401 `bad_password`；连续失败会逐步加长等待，超过上限返回 429 `locked`；排队的登录请求太多时返回 429 `busy`。
+
+### `POST /api/auth/logout`
+
+不需要请求体（仍要带 `X-Requested-With` 请求头）→ `{"ok": true}` 并清除 Cookie，当前登录立即失效。
+
+### `GET /api/me`
+
+确认登录还有效：`{"authenticated": true, "demo": false}`；没登录返回 401 `unauthorized`。`demo` 表示当前是不是演示模式。
 
 ---
 
@@ -221,7 +229,7 @@
 
 所有字段都可省略，只改传了的：`data_dir`、`key_file`、`my_username`、`cache_idle_minutes`、`listen_host`、`port`、`allowed_hosts`（数组）、`agent_remote`（布尔）。
 
-数据目录和密钥先验证再保存。响应 `{"ok": true, "restart_required": false}`。
+先校验再保存：任何一项不合法（端口、监听地址、允许的主机名、数据目录或密钥），其他项都不会被改。响应 `{"ok": true, "restart_required": false}`。
 
 #### `POST /api/settings/password`
 

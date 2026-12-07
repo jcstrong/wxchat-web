@@ -158,6 +158,9 @@ class QM:
         self.tokens = {}
         self.answers = []
 
+    def next_pending(self, wait=0):
+        return None
+
     def check_token(self, t):
         return self.tokens.get(t)
 
@@ -179,6 +182,7 @@ def mkapp(**over):
     a.saves = 0
     a.cfg.save = lambda: setattr(a, "saves", a.saves + 1)
     a.sessions, a.throttle, a.qm = auth.Sessions(), auth.LoginThrottle(), QM()
+    a.queries = q  # 真实的查询层 + 演示数据：守卫放行之后，处理函数要真的跑得通
     a.quiet = True
     a.is_setup = lambda: a.cfg.configured
     a.is_authenticated = lambda c: bool(c and a.sessions.check(c))
@@ -195,10 +199,15 @@ def mkapp(**over):
     return a
 
 
-def call(app, method, path, headers=None, body=None, **kw):
+def call(app, method, path, headers=None, body=None, capture=True, **kw):
+    """capture=False 时不重定向标准错误。重定向是进程全局的：多个线程同时调用会互相覆盖，
+    结束后恢复成别人的缓冲区，之后整个测试的报错信息都会被吞掉——在子线程里调用必须带 capture=False。"""
     raw = b"" if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
     h = Stub(app, method, path, headers or {}, raw, **kw)
     h.headers["Content-Length"] = str(len(raw))
+    if not capture:
+        httpd.Handler._handle(h, method)
+        return h
     err = io.StringIO()
     with contextlib.redirect_stderr(err):  # 兜底 500 会往 stderr 打堆栈：这里顺便抓下来，用来断言“没有打堆栈”
         httpd.Handler._handle(h, method)
@@ -207,6 +216,7 @@ def call(app, method, path, headers=None, body=None, **kw):
 
 
 XR = {"X-Requested-With": "fetch"}
+STDERR0 = sys.stderr  # 测试结束时它必须还是原来那个：被留在重定向状态的话，后面的报错信息会被悄悄吞掉
 
 
 def login(app, password="correct-horse"):
@@ -361,7 +371,7 @@ app = mkapp()
 slept, real_time = [], httpd.time
 httpd.time = types.SimpleNamespace(sleep=lambda d: slept.append(d), time=time.time)
 try:
-    ths = [threading.Thread(target=lambda: call(app, "POST", "/api/auth/login", XR, {"password": "wrong-pass"})) for _ in range(6)]
+    ths = [threading.Thread(target=lambda: call(app, "POST", "/api/auth/login", XR, {"password": "wrong-pass"}, capture=False)) for _ in range(6)]
     [t.start() for t in ths]; [t.join() for t in ths]
 finally:
     httpd.time = real_time
@@ -424,9 +434,10 @@ check("请求体出错后，同一条连接上的下一个正常请求不受影�
 print("\n== L-5 / L-6 / L-11：agent 接口 ==")
 app = mkapp()
 A = {"Authorization": "Bearer " + "a" * 48}
-for path in ["/api/agent/protocol", "/api/agent/next", "/api/agent/tools/conversations?q=x", "/api/agent/tools/search_all?q=x"]:
+for path, want, key in [("/api/agent/protocol", 200, None), ("/api/agent/next", 204, None), ("/api/agent/tools/conversations?q=x", 200, "items"), ("/api/agent/tools/search_all?q=x", 200, "messages")]:
     h = call(app, "GET", path, A, peer="127.0.0.1")
-    check("本机 + 正确令牌 %s → 不是 401/403" % path.split("?")[0], h.status not in (401, 403), h.status)
+    got = h.out()  # 不只看“守卫放行了”：守卫后面的处理函数也要真的跑通（以前只断言不是 401/403，实际返回 500 也没发现）
+    check("本机 + 正确令牌 %s → %s%s" % (path.split("?")[0], want, "，结果带 %s" % key if key else ""), h.status == want and (key is None or isinstance(got, dict) and key in got and "now" in got), "%s %s" % (h.status, str(got)[:120]))
     h = call(app, "GET", path, A, peer="203.0.113.9")
     check("非本机 + 正确令牌 %s → 403 remote_disabled" % path.split("?")[0], h.status == 403 and h.error() == "remote_disabled", "%s %s" % (h.status, h.error()))
     h = call(app, "GET", path, {}, peer="203.0.113.9")
@@ -616,19 +627,53 @@ with wcdb._open_part(part) as fh:
     check("写入中的 .part 文件一创建就是 0600", oct(os.fstat(fh.fileno()).st_mode & 0o777) == "0o600", oct(os.fstat(fh.fileno()).st_mode & 0o777))
 q2 = query.Queries(engine.DemoEngine(os.path.join(WORK, "demo2")))
 q2.contacts()
-old = list(getattr(q2._local, "conns", {}).values())
+old = list(q2._conns.values())
 check("查询层打开过连接", len(old) >= 1)
 q2.invalidate_names()
+check("清除解密副本后（invalidate_names）所有连接被立刻关闭", q2.open_count() == 0 and q2._epoch == 1 and all(isinstance(raises(lambda c=c: c.execute("SELECT 1"), sqlite3.ProgrammingError), sqlite3.ProgrammingError) for c in old))
 q2.messages(demo.ZH, limit=1)  # contacts() 自带缓存，不一定去取连接；这里确保走一次 _conn
 q2.contacts()
 q2.contacts()
-now_conns = list(getattr(q2._local, "conns", {}).values())
-check("清除解密副本后（invalidate_names）本线程的旧连接被关闭、换成新连接", q2._epoch == 1 and len(old) >= 1 and all(c not in now_conns for c in old) and isinstance(raises(lambda: old[0].execute("SELECT 1"), sqlite3.ProgrammingError), sqlite3.ProgrammingError) and len(now_conns) >= 1, (len(old), len(now_conns)))
-other = {}
-t = threading.Thread(target=lambda: other.update(c=q2._conn("contact/contact.db")))  # 另一个线程打开的连接
-t.start(); t.join(5)
-q2.invalidate_names()  # 在主线程里清除副本
-check("别的线程手里的连接也被立刻关掉", "c" in other and isinstance(raises(lambda: other["c"].execute("SELECT 1"), sqlite3.ProgrammingError), sqlite3.ProgrammingError))
+check("关闭之后再查询会重新打开连接", q2.open_count() >= 1)
+
+
+def _q_worker():
+    for _ in range(6):
+        q2.conversations(limit=5)
+        q2.messages(demo.ZH, limit=3)
+
+
+# S-3：连接不随线程（网络连接）增长。以前每个线程各开一份，线程结束后从不关闭，约 250 条网络连接就用完 launchd 默认的文件数名额
+ths = [threading.Thread(target=_q_worker) for _ in range(16)]
+[t.start() for t in ths]
+[t.join(60) for t in ths]
+rels = {k[0] for k in q2._conns}
+check("16 个线程各查询 12 次之后：每个库文件只有一个连接，所有线程共用", not any(t.is_alive() for t in ths) and len(rels) >= 2 and q2.open_count() == len(rels), "%d 个连接 / %d 个库" % (q2.open_count(), len(rels)))
+
+# S-2：别的线程正在读库时清除连接。以前会在别的线程读的时候关掉它用的连接，整个进程段错误——
+# 这条用例要是退回旧写法，测试进程会直接以 139 退出，整个测试套件失败
+q_errs = []
+
+
+def _q_hammer():
+    try:
+        for _ in range(80):
+            q2.conversations(limit=5)
+            q2.messages(demo.ZH, limit=5)
+    except Exception as e:  # noqa: BLE001
+        q_errs.append("%s: %s" % (type(e).__name__, e))
+
+
+ths = [threading.Thread(target=_q_hammer) for _ in range(6)]
+[t.start() for t in ths]
+n_close = 0
+while any(t.is_alive() for t in ths) and n_close < 20000:  # 读库的线程没跑完就一直清：和复审的复现脚本同样的压力
+    q2.close_all()
+    n_close += 1
+    time.sleep(0.002)
+[t.join(120) for t in ths]
+check("6 个线程连续读库时清除连接 %d 次：进程不崩、查询全部成功" % n_close, not q_errs and not any(t.is_alive() for t in ths), q_errs[:2])
+check("反复清除之后：同一个库不会同时留着两个连接，再查询也正常", q2.open_count() == len({k[0] for k in q2._conns}) and len(q2.messages(demo.ZH, limit=1)["messages"]) >= 1, q2.open_count())
 qm = QueryManager.__new__(QueryManager)
 trimmed = QueryManager._trim({"type": "answer", "main": "m", "sub": "第一条是你发的：这是聊天原文", "_sub_head": "第一条是你发的", "facts": [], "first": [{"text": "这是聊天原文"}], "thread": {"username": "x"}})
 check("_trim：不把聊天原文写进落盘的 sub", trimmed["sub"] == "第一条是你发的" and "first" not in trimmed and trimmed["_lazy"] is True and trimmed["_sub_head"] == "第一条是你发的")
@@ -1001,6 +1046,115 @@ else:
 app = mkapp(); app.cfg.data["port"] = 19001
 h = call(app, "GET", "/api/status")
 check("/api/status 带上端口（首次设置向导用）", h.status == 200 and h.out().get("port") == 19001, h.out())
+
+# ---------------------------------------------------------------- 复审第二轮：M-7 / L-13 / L-14 / L-18
+print("\n== M-7 / L-13 / L-14 / L-18：复审第二轮 ==")
+# M-7：读库出错时的分类。以前所有 SQLite 异常都当成“副本损坏”并丢掉副本，真实数据上等于每个失败的请求都触发一次重新解密
+calls7 = {"invalidate": 0}
+eng7 = types.SimpleNamespace(get_db=lambda rel: os.path.join(WORK, "nope", "x.db"), generation=lambda rel: 7,
+                             invalidate=lambda rel: calls7.__setitem__("invalidate", calls7["invalidate"] + 1))
+q7 = query.Queries(eng7)
+e7 = raises(lambda: q7._run("contact/contact.db", "SELECT 1"), EngineError)
+check("副本打不开（文件不在）→ io，不丢副本", isinstance(e7, EngineError) and e7.code == "io" and calls7["invalidate"] == 0, "%s %s" % (type(e7).__name__, e7))
+bad7 = os.path.join(WORK, "bad7.db")
+with open(bad7, "wb") as fh:
+    fh.write(b"this is not a sqlite database at all" * 100)
+eng7.get_db = lambda rel: bad7
+e7 = raises(lambda: q7._run("contact/contact.db", "SELECT 1"), EngineError)
+check("副本内容不是数据库 → copy_corrupt，丢掉副本", isinstance(e7, EngineError) and e7.code == "copy_corrupt" and calls7["invalidate"] == 1, "%s %s" % (type(e7).__name__, e7))
+check("坏副本的连接被关掉，没有留在连接表里", q7.open_count() == 0, q7.open_count())
+
+
+def _boom_io(**kw):
+    raise EngineError("io", "暂时打不开数据库副本，请稍后重试")
+
+
+app = mkapp(queries=types.SimpleNamespace(conversations=_boom_io))
+h = call(app, "GET", "/api/conversations", {"Cookie": login(app)})
+check("io 是可以稍后重试的错误 → 503", h.status == 503 and h.error() == "io" and not h.traceback, "%s %s" % (h.status, h.error()))
+
+# L-13：保存设置时任何一项不合法，其他项都不能先生效
+app = mkapp()
+cookie = login(app)
+before13 = json.dumps(app.cfg.data, sort_keys=True)
+h = call(app, "PUT", "/api/settings", {"Cookie": cookie, **XR}, {"allowed_hosts": ["nas.example.com"], "agent_remote": True, "cache_idle_minutes": 0, "listen_host": "127.0.0.1", "port": 99999})
+check("端口不合法 → 400 bad_port，同一请求里的其他项也不生效、不写盘", h.status == 400 and h.error() == "bad_port" and json.dumps(app.cfg.data, sort_keys=True) == before13 and app.saves == 0, "%s %s" % (h.status, h.error()))
+h = call(app, "GET", "/api/status", host="nas.example.com")
+check("被拒的那次请求没有把主机名加进允许列表", h.status == 400, h.status)
+applied = {"n": 0}
+app = mkapp(apply_settings=lambda *a, **kw: (applied.__setitem__("n", applied["n"] + 1), (False, None))[1])
+h = call(app, "PUT", "/api/settings", {"Cookie": login(app), **XR}, {"data_dir": "/x/other", "port": 99999})
+check("端口不合法时不去碰数据目录（不触发校验或解密）", h.status == 400 and applied["n"] == 0, applied)
+
+# L-14：监听地址只接受 IPv4 字面量
+check("parse_listen_host：IPv4 通过，其余都是 None", util.parse_listen_host("100.64.0.9") == "100.64.0.9" and util.parse_listen_host(" 0.0.0.0 ") == "0.0.0.0"
+      and [util.parse_listen_host(v) for v in ["evil.example.com", "localhost", "100.64.0.9:8797", "999.1.1.1", "::1", "", None, "100.64.0.9/path", "0x7f.0.0.1"]] == [None] * 9)
+app = mkapp()
+cookie = login(app)
+for bad_host in ["evil.example.com", "localhost", "100.64.0.9:8797", "999.1.1.1", "::1", "0x7f.0.0.1"]:
+    h = call(app, "PUT", "/api/settings", {"Cookie": cookie, **XR}, {"listen_host": bad_host, "allowed_hosts": ["nas.example.com"]})
+    check("保存设置：监听地址 %r → 400 bad_listen_host，不写盘" % bad_host, h.status == 400 and h.error() == "bad_listen_host" and app.saves == 0, "%s %s" % (h.status, h.error()))
+for ok_host in ["127.0.0.1", "0.0.0.0", "100.64.0.9"]:
+    h = call(app, "PUT", "/api/settings", {"Cookie": cookie, **XR}, {"listen_host": ok_host, "port": 8797})
+    check("保存设置：监听地址 %s → 200" % ok_host, h.status == 200 and app.cfg.data["listen_host"] == ok_host, h.status)
+app.cfg.data["listen_host"] = "evil.example.com"  # 设置文件被手改过
+h = call(app, "PUT", "/api/settings", {"Cookie": cookie, **XR}, {"port": 9000})
+check("设置里存的监听地址不合法、这次没改它 → 保存后回到 127.0.0.1", h.status == 200 and app.cfg.data["listen_host"] == "127.0.0.1" and app.cfg.data["port"] == 9000, h.out())
+app = mkapp()
+app.cfg.data.update(data_dir="", key_file="", password_hash="")
+app.setup_code = "CODE-" + "t" * 12
+app.validate_paths = lambda *a: None
+app.reload_engine = lambda warm=True: None
+h = call(app, "POST", "/api/setup", XR, {"password": "correct-horse", "data_dir": "/x/db_storage", "key_file": "/x/key.json", "listen_host": "evil.example.com", "port": 8797, "setup_code": "CODE-" + "t" * 12})
+check("首次设置：监听地址不是 IPv4 地址 → 400 bad_listen_host，不写盘", h.status == 400 and h.error() == "bad_listen_host" and app.saves == 0 and not app.cfg.configured, "%s %s" % (h.status, h.error()))
+
+# L-18：Tailscale 探测的输出不正常时不抛异常、不给出不是 IPv4 的地址
+from unittest import mock  # noqa: E402
+
+
+class _R:
+    def __init__(self, out, rc=0):
+        self.stdout, self.returncode = out, rc
+
+
+def _run_bad(cmd, **kw):
+    return _R("not an ip\n") if cmd[1:] == ["ip", "-4"] else _R(json.dumps({"Self": "oops", "MagicDNSSuffix": 42}))
+
+
+with mock.patch("subprocess.run", _run_bad):
+    check("Tailscale 探测：地址不是 IPv4、JSON 结构不对 → (None, None)", engine.detect_tailscale() == (None, None), engine.detect_tailscale())
+
+
+def _run_bad2(cmd, **kw):
+    return _R("") if cmd[1:] == ["ip", "-4"] else _R("{not json")
+
+
+with mock.patch("subprocess.run", _run_bad2):
+    check("Tailscale 探测：命令没有输出、另一条输出不是 JSON → (None, None)", engine.detect_tailscale() == (None, None))
+
+
+def _run_ok(cmd, **kw):
+    return _R("100.64.0.9\n100.64.0.10\n") if cmd[1:] == ["ip", "-4"] else _R(json.dumps({"Self": {"DNSName": "mini.tail1234.ts.net."}, "MagicDNSSuffix": "tail1234.ts.net."}))
+
+
+with mock.patch("subprocess.run", _run_ok):
+    got_ts = engine.detect_tailscale()
+    check("Tailscale 探测：正常输出（后缀带结尾的点也一样）→ 取第一行地址和 MagicDNS 主机名，主机名不带结尾的点", got_ts == ("100.64.0.9", "mini.tail1234.ts.net"), got_ts)
+
+# L-18：索引建立失败后，等着的线程马上得到结果（以前要空等到 240 秒超时）
+eng8 = engine.RealEngine(types.SimpleNamespace(get=lambda k, d=None: d, data={}), None, os.path.join(WORK, "eng8"))
+eng8._building = True  # 假装另一个线程正在建索引
+res8 = {}
+t8 = threading.Thread(target=lambda: res8.update(err=raises(eng8.ensure_index, EngineError)))
+t8.start()
+time.sleep(1.5)
+eng8._building = False  # 那次建立结束了，但没有成功（没有就绪）
+t8.join(20)
+e8 = res8.get("err")
+check("索引建立失败后，等着的线程两秒左右就得到 index_failed", not t8.is_alive() and isinstance(e8, EngineError) and e8.code == "index_failed", e8)
+
+
+check("测试全程标准错误没有被留在重定向状态（否则报错信息会被吞掉）", sys.stderr is STDERR0, sys.stderr)
 
 # ---------------------------------------------------------------- 汇总
 print("\n结果：%s（通过 %d / 总数 %d）" % ("全部通过" if not fails else "失败 %d 项" % len(fails), passes, passes + len(fails)))

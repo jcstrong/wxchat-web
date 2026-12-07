@@ -83,12 +83,15 @@ class Client:
         return self.call("PUT", path, {} if body is None else body, **kw)
 
 
-def start(args, need_code=False):
-    """启动一个服务并等它就绪；need_code 时把启动输出里的设置码读出来。"""
+def start(args, need_code=False, nofile=None):
+    """启动一个服务并等它就绪；need_code 时把启动输出里的设置码读出来。
+    nofile：给服务进程设“最多同时打开多少个文件”的上限，用来模拟 launchd 给用户服务的默认值 256。"""
     port = free_port()
     home = tempfile.mkdtemp(prefix="wxweb_http_", dir="/tmp")
     dirs.append(home)
     cmd = [PY, "-B", "server.py", "--listen", "127.0.0.1", "--port", str(port), "--home", home, "--quiet"] + args
+    if nofile:
+        cmd = ["/bin/sh", "-c", 'ulimit -n %d; exec "$0" "$@"' % nofile] + cmd
     p = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     procs.append(p)
     lines, code = [], []
@@ -349,6 +352,23 @@ try:
     check("退出后再登录能读数据", c2.get("/api/conversations")[0] == 200)
     s, body, hd = c2.get("/", raw=True)
     check("设置完成后首页照常可取", s == 200 and b"<!doctype html>" in body)
+
+    print("\n== 复审第二轮：数据库连接不随网络连接数增长（服务进程的文件数上限设为 256）==")
+    c4, p4, _ = start(["--demo"], nofile=256)
+    port4 = int(c4.base.rsplit(":", 1)[1])
+    codes4, first_err = {}, None
+    t0 = time.time()
+    for i in range(400):  # urllib 每个请求用一条新的网络连接：以前每条连接都会留下一个永不关闭的数据库连接，250 条左右就用完名额
+        s, d, _ = c4.get("/api/conversations?limit=3", timeout=20)
+        codes4[s] = codes4.get(s, 0) + 1
+        if s != 200 and first_err is None:
+            first_err = "第 %d 个请求：%s" % (i + 1, (d.get("error") or {}).get("code") if isinstance(d, dict) else d)
+    check("文件数上限 256 时，连续 400 条各自新建连接的请求全部成功", codes4.get(200) == 400, "%s ｜ %.1f 秒 ｜ %s" % (codes4, time.time() - t0, first_err))
+    check("服务进程没有崩溃、还能继续响应", p4.poll() is None and c4.get("/api/status")[0] == 200)
+    s, d, _ = c4.put("/api/settings", {"listen_host": "evil.example.com"})
+    check("保存设置：监听地址不是 IPv4 地址 → 400 bad_listen_host", s == 400 and d["error"]["code"] == "bad_listen_host", (s, d))
+    s, d, _ = c4.put("/api/settings", {"listen_host": "100.64.0.9", "port": port4})
+    check("保存设置：IPv4 地址可以保存；地址变了会要求重启", s == 200 and d.get("restart_required") is True, (s, d))
 
     print("\n结果：%s（通过 %d / 总数 %d）" % ("全部通过" if not fails else "失败 %d 项" % len(fails), passes, passes + len(fails)))
 finally:
