@@ -41,14 +41,20 @@ show_status() {
   if [ -n "${PID:-}" ]; then
     say "服务正在运行（进程 $PID）。"
     P=$(running_port)
-    if curl -s -m 3 -o /dev/null "http://127.0.0.1:$P/api/status"; then
+    ST=$(curl -s -m 3 "http://127.0.0.1:$P/api/status" 2>/dev/null)
+    if printf '%s' "$ST" | grep -qE '"setup": *true'; then
       say "本机地址：http://127.0.0.1:$P/"
+    elif printf '%s' "$ST" | grep -qE '"setup": *false'; then
+      say "本机地址：http://127.0.0.1:$P/"
+      # 设置码只在“以 设置码： 开头”的那一行；下一行的说明文字里也有这几个字
+      CODE_LINE=$(grep -E '^设置码[：:]' "$LOG" 2>/dev/null | tail -n 1)
+      if [ -n "$CODE_LINE" ]; then
+        say "还没有完成首次设置。$CODE_LINE"
+      else
+        say "还没有完成首次设置。这一轮启动的输出里没有设置码这一行，重新启动一次服务再看。"
+      fi
     else
-      say "端口 $P 暂时没有响应（可能正在启动）。"
-    fi
-    if [ -f "$LOG" ] && ! curl -s -m 3 "http://127.0.0.1:$P/api/status" | grep -q '"setup": *true'; then
-      say "还没有完成首次设置。设置码在这一行里："
-      grep '设置码' "$LOG" | tail -1
+      say "端口 $P 暂时没有响应（可能正在启动，或者监听地址不是本机）。"
     fi
   else
     say "服务没有在运行。"
@@ -86,8 +92,16 @@ PY
 
 mkdir -p "$HOME/Library/LaunchAgents" "$DATA_DIR"
 chmod 700 "$DATA_DIR"
-# 之前的老版本把日志放在 ~/Library/Logs 下（同机别的账户可读，里面有设置码）：移过来
-[ -f "$HOME/Library/Logs/wxchat-web.log" ] && ! [ -f "$LOG" ] && mv "$HOME/Library/Logs/wxchat-web.log" "$LOG"
+# 以前的老版本把日志放在 ~/Library/Logs 下（同机别的账户可读，里面有设置码）：挪进只有本人能读的运行数据目录
+OLD_LOG="$HOME/Library/Logs/wxchat-web.log"
+if [ -f "$OLD_LOG" ]; then
+  if [ -f "$LOG" ]; then
+    mv "$OLD_LOG" "$DATA_DIR/wxchat-web.old.log" && say "旧位置的日志已移到：$DATA_DIR/wxchat-web.old.log"
+    chmod 600 "$DATA_DIR/wxchat-web.old.log" 2>/dev/null
+  else
+    mv "$OLD_LOG" "$LOG" && say "旧位置的日志已移到：$LOG"
+  fi
+fi
 [ -f "$LOG" ] && chmod 600 "$LOG"
 
 cat > "$PLIST" <<EOF

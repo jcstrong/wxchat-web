@@ -668,11 +668,14 @@ ths = [threading.Thread(target=_q_hammer) for _ in range(6)]
 [t.start() for t in ths]
 n_close = 0
 while any(t.is_alive() for t in ths) and n_close < 20000:  # 读库的线程没跑完就一直清：和复审的复现脚本同样的压力
-    q2.close_all()
+    if n_close % 2:
+        q2.invalidate_names()  # 保存设置、清除副本时走的是这个：关连接 + 让名称缓存失效
+    else:
+        q2.close_all()
     n_close += 1
     time.sleep(0.002)
 [t.join(120) for t in ths]
-check("6 个线程连续读库时清除连接 %d 次：进程不崩、查询全部成功" % n_close, not q_errs and not any(t.is_alive() for t in ths), q_errs[:2])
+check("6 个线程连续读库时交替清除连接、让名称缓存失效 %d 次：进程不崩、查询全部成功" % n_close, not q_errs and not any(t.is_alive() for t in ths), q_errs[:2])
 check("反复清除之后：同一个库不会同时留着两个连接，再查询也正常", q2.open_count() == len({k[0] for k in q2._conns}) and len(q2.messages(demo.ZH, limit=1)["messages"]) >= 1, q2.open_count())
 qm = QueryManager.__new__(QueryManager)
 trimmed = QueryManager._trim({"type": "answer", "main": "m", "sub": "第一条是你发的：这是聊天原文", "_sub_head": "第一条是你发的", "facts": [], "first": [{"text": "这是聊天原文"}], "thread": {"username": "x"}})
@@ -1063,6 +1066,14 @@ eng7.get_db = lambda rel: bad7
 e7 = raises(lambda: q7._run("contact/contact.db", "SELECT 1"), EngineError)
 check("副本内容不是数据库 → copy_corrupt，丢掉副本", isinstance(e7, EngineError) and e7.code == "copy_corrupt" and calls7["invalidate"] == 1, "%s %s" % (type(e7).__name__, e7))
 check("坏副本的连接被关掉，没有留在连接表里", q7.open_count() == 0, q7.open_count())
+inv9 = {"n": 0}
+eng9 = types.SimpleNamespace(get_db=q2.engine.get_db, generation=q2.engine.generation, invalidate=lambda rel: inv9.__setitem__("n", inv9["n"] + 1))
+q9 = query.Queries(eng9)
+q9._run("contact/contact.db", "SELECT count(*) FROM contact")
+e9 = raises(lambda: q9._run("contact/contact.db", "SELECT username FROM contact WHERE local_type = ? OR delete_flag = ?", ("x",)), EngineError)
+check("SQL 的绑定参数数量不对（代码问题）→ io，不丢副本、连接还留着", isinstance(e9, EngineError) and e9.code == "io" and inv9["n"] == 0 and q9.open_count() == 1, "%s %s" % (type(e9).__name__, e9))
+e9 = raises(lambda: q9._run("contact/contact.db", "SELECT x FROM no_such_table_here"), EngineError)
+check("副本里没有这个表 → 目前按 copy_corrupt 处理并丢副本（已知限制：表结构不同的微信版本会这样）", isinstance(e9, EngineError) and e9.code == "copy_corrupt" and inv9["n"] == 1 and q9.open_count() == 0, "%s %s" % (type(e9).__name__, e9))
 
 
 def _boom_io(**kw):
