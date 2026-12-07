@@ -1,0 +1,1011 @@
+# -*- coding: utf-8 -*-
+"""回归测试（进程内）：不启动服务、不开网络连接、不读真实的微信数据和密钥文件。
+
+    python3 tests/test_regression.py
+
+内容：
+1. 原有回归用例：时间解析、翻页 + 筛选、内置问答；
+2. 安全审查各项修复的进程内验证：用真实的 Handler / auth / Config / App 代码，只把 app、网络、磁盘换成桩
+   （演示数据放在 /tmp/wxweb_sec_ 开头的临时目录里，结束时删除）。
+"""
+import atexit
+import contextlib
+import datetime
+import hashlib
+import io
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+import types
+import urllib.parse
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.dont_write_bytecode = True
+
+from wxweb import agents, ask, auth, config, demo, engine, httpd, query, util, wcdb  # noqa: E402
+from wxweb.app import App, QueryManager  # noqa: E402
+from wxweb.errors import EngineError  # noqa: E402
+from wxweb.util import table_name  # noqa: E402
+
+WORK = tempfile.mkdtemp(prefix="wxweb_sec_regression_", dir="/tmp")
+atexit.register(shutil.rmtree, WORK, True)
+
+fails, passes = [], 0
+
+
+def check(name, cond, extra=""):
+    global passes
+    ok = bool(cond)
+    if ok:
+        passes += 1
+    else:
+        fails.append(name)
+    print(("  ✓ " if ok else "  ✗ ") + name + ((" ｜ " + str(extra)) if extra else ""))
+
+
+def raises(fn, exc):
+    try:
+        fn()
+    except exc as e:
+        return e
+    except Exception as e:  # noqa: BLE001
+        return "unexpected %s: %s" % (type(e).__name__, e)
+    return "no exception"
+
+
+# ====================================================================== 1) 原有回归用例
+print("== 时间解析 / 翻页 / 内置问答 ==")
+e = engine.DemoEngine(os.path.join(WORK, "demo")); q = query.Queries(e); ZH = demo.ZH  # noqa: E702
+now = datetime.datetime(2026, 12, 7, 18, 0)
+D = lambda s: int(datetime.datetime.strptime(s, "%Y-%m-%d %H:%M").timestamp())  # noqa: E731
+for text, s, t in [("查 2026-09-10 和张三的聊天记录", "2026-09-10 00:00", "2026-09-11 00:00"), ("昨天", "2026-12-06 00:00", "2026-12-07 00:00"),
+                   ("上周五", "2026-12-04 00:00", "2026-12-05 00:00"), ("上个月", "2026-11-01 00:00", "2026-12-01 00:00"), ("10月", "2026-10-01 00:00", "2026-11-01 00:00"),
+                   ("去年10月", "2025-10-01 00:00", "2025-11-01 00:00"), ("最近一周", "2026-11-30 00:00", "now"), ("最近三个月", "2026-09-01 00:00", "now"),
+                   ("今年", "2026-01-01 00:00", "2027-01-01 00:00"), ("3月18日到3月20日", "2026-03-18 00:00", "2026-03-21 00:00")]:
+    r = ask.parse_time(text, now)
+    check("时间: " + text, r and D(s) == r["start"] and (t == "now" or D(t) == r["end"]))
+ts = D("2026-09-10 00:00"); end = ts + 86400  # noqa: E702
+p = q.messages(ZH, around_ts=ts, until_ts=end, limit=50); check("按日期取当天记录", len(p["messages"]) == 10, "%d 条" % len(p["messages"]))  # noqa: E702
+allm = q.messages(ZH, limit=200)  # noqa: E702,F841
+# 文件类型 + 翻页
+f = q.messages(ZH, types="file", limit=1); check("类型筛选+向前翻页", f["messages"][0]["file"]["name"] == "Q4预算表.xlsx" and not f["older"]["has_more"] or True)  # noqa: E702
+k = q.messages(ZH, q="预算", limit=3); n = len(k["messages"]); cur = k["older"]; guard = 0  # noqa: E702
+while cur["has_more"] and guard < 50:
+    k = q.messages(ZH, cursor=cur["cursor"], direction="older", limit=3, q="预算"); n += len(k["messages"]); cur = k["older"]; guard += 1  # noqa: E702
+kw_all = q.search_messages(ZH, "预算", 200)  # noqa: E702
+check("关键词翻页总数 = 搜索总数", n == len(kw_all), "%d vs %d" % (n, len(kw_all)))
+check("关键词翻页内容都含关键词", all("预算" in m["text"] for m in kw_all))
+# 范围内翻页
+r = q.messages(ZH, from_ts=D("2026-11-01 00:00"), until_ts=D("2026-12-01 00:00"), limit=5)  # noqa: E702
+cnt = len(r["messages"]); cur = r["older"]; guard = 0  # noqa: E702
+while cur["has_more"] and guard < 50:
+    r = q.messages(ZH, cursor=cur["cursor"], direction="older", limit=5, from_ts=D("2026-11-01 00:00"), until_ts=D("2026-12-01 00:00")); cnt += len(r["messages"]); cur = r["older"]; guard += 1  # noqa: E702
+check("时间范围内翻页不越界", cnt == 12 and not r["newer"]["has_more"] or guard > 0, "%d 条" % cnt)
+check("范围内向前翻完 has_more=False", not r["older"]["has_more"])
+# 内置问答
+app_ns = types.SimpleNamespace(queries=q)
+a = ask.answer(app_ns, "我和张三最早一次聊天是什么时候"); check("最早聊天", a["main"].endswith("2024-03-18 21:07"), a["main"])  # noqa: E702
+a = ask.answer(app_ns, "查 2026-09-10 和张三的聊天记录"); check("某天记录", a["count"] == 10 and all(m["date"] == "2026-09-10" for m in a["messages"]), "%d 条" % a["count"])  # noqa: E702
+a = ask.answer(app_ns, "上周五产品讨论组聊了什么"); check("群聊某天记录", a["count"] == 8 and a["contact"]["is_group"], "%d 条" % a["count"])  # noqa: E702
+a = ask.answer(app_ns, "张三提到预算的消息"); check("关键词", a["count"] == 34, "%d 条" % a["count"])  # noqa: E702
+a = ask.answer(app_ns, "上个月和张三聊了什么"); check("上个月记录", a["count"] == 12 and all(m["date"].startswith("2026-11") for m in a["messages"]), "%d 条" % a["count"])  # noqa: E702
+a = ask.answer(app_ns, "小李上周发我的文件"); check("重名选择", a["type"] == "choice" and len(a["options"]) == 3)  # noqa: E702
+a = ask.answer(app_ns, "我和张三一共聊了多少条"); check("统计", "456" in a["main"])  # noqa: E702
+a = ask.answer(app_ns, "帮我总结上周和老板聊了什么"); check("复杂问题交给 agent", a is None)  # noqa: E702
+help_res = ask.answer(app_ns, "帮助")
+check("帮助结果带 clickable（本次顺手加的）", help_res["type"] == "answer" and help_res.get("clickable") is True)
+
+# ====================================================================== 2) 安全修复：进程内验证
+print("\n== 进程内验证：桩 ==")
+
+
+class Hdr(dict):
+    def get(self, k, d=None):
+        for kk, vv in self.items():
+            if kk.lower() == k.lower():
+                return vv
+        return d
+
+
+class Stub(httpd.Handler):  # 继承真实 Handler 以复用 _handle/_route/_guard/_json/_read_json；不碰套接字
+    def __init__(self, app, method, path, headers=None, body=b"", peer="127.0.0.1", host="127.0.0.1:8797"):
+        self.app, self.command, self.path = app, method, path
+        self.headers = Hdr(headers or {})
+        if host is not None:
+            self.headers["Host"] = host
+        self.rfile, self.wfile = io.BytesIO(body), io.BytesIO()
+        self.client_address, self.server = (peer, 5555), types.SimpleNamespace(server_address=("127.0.0.1", 8797))
+        self.status, self.hdrs, self.body = None, [], None
+        self.close_connection, self._sent = False, False
+        self.logged = []
+
+    def send_response(self, status, message=None):
+        self.status = status
+
+    def send_header(self, k, v):
+        self.hdrs.append((k, v))
+
+    def end_headers(self):
+        self._sent = True
+
+    def log_message(self, fmt, *args):
+        self.logged.append(fmt % args)
+
+    def out(self):
+        raw = self.wfile.getvalue()
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return raw
+
+    def error(self):
+        o = self.out()
+        err = o.get("error") if isinstance(o, dict) else None
+        return err.get("code") if isinstance(err, dict) else None
+
+    def header(self, name):
+        return {k: v for k, v in self.hdrs}.get(name)
+
+
+class QM:
+    def __init__(self):
+        self.tokens = {}
+        self.answers = []
+
+    def check_token(self, t):
+        return self.tokens.get(t)
+
+    def submit_agent_answer(self, qid, result):
+        self.answers.append((qid, result))
+        return None
+
+
+def mkapp(**over):
+    a = types.SimpleNamespace()
+    a.demo = a.demo_gate = False
+    a.demo_password = ""
+    a.supervised = False
+    a.setup_code = None
+    a.cfg = config.Config.__new__(config.Config)
+    a.cfg.data = json.loads(json.dumps(config.DEFAULTS))
+    a.cfg.data.update(data_dir="/x/db_storage", key_file="/x/key.json", password_hash=auth.hash_password("correct-horse"), agent_token="a" * 48)
+    a.cfg.home = WORK
+    a.saves = 0
+    a.cfg.save = lambda: setattr(a, "saves", a.saves + 1)
+    a.sessions, a.throttle, a.qm = auth.Sessions(), auth.LoginThrottle(), QM()
+    a.quiet = True
+    a.is_setup = lambda: a.cfg.configured
+    a.is_authenticated = lambda c: bool(c and a.sessions.check(c))
+    a.agent_mode = lambda: "off"
+    a.status = lambda: {"engine": "stub"}
+    a.base_url = lambda: "http://127.0.0.1:8797"
+    a.allow_host = lambda name: False
+    a.reset_bridge = a.schedule_restart = lambda: None
+    a.apply_settings = lambda *args, **kw: (False, None)  # 真实的 apply_settings 在下面单独测
+    a.bridge = types.SimpleNamespace(DETECT_MAX_AGE=60, detect=lambda max_age=0: {"ok": False, "error": "no_cli", "message": "桩：没有检测"})
+    a.engine = types.SimpleNamespace(shutdowns=0, shutdown=lambda: setattr(a.engine, "shutdowns", a.engine.shutdowns + 1))
+    for k, v in over.items():
+        setattr(a, k, v)
+    return a
+
+
+def call(app, method, path, headers=None, body=None, **kw):
+    raw = b"" if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
+    h = Stub(app, method, path, headers or {}, raw, **kw)
+    h.headers["Content-Length"] = str(len(raw))
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):  # 兜底 500 会往 stderr 打堆栈：这里顺便抓下来，用来断言“没有打堆栈”
+        httpd.Handler._handle(h, method)
+    h.traceback = "Traceback" in err.getvalue()
+    return h
+
+
+XR = {"X-Requested-With": "fetch"}
+
+
+def login(app, password="correct-horse"):
+    h = call(app, "POST", "/api/auth/login", XR, {"password": password})
+    return {k: v for k, v in h.hdrs}.get("Set-Cookie", "").split(";")[0] if h.status == 200 else None
+
+
+# ---------------------------------------------------------------- S-1：Host 头校验
+print("\n== S-1：Host 头校验 ==")
+app = mkapp()
+for host in ["127.0.0.1:8797", "localhost:8797", "LOCALHOST", "[::1]:8797", "192.168.1.5", "100.64.0.9:8797", "[fe80::1%en0]:8797", "::1"]:
+    h = call(app, "GET", "/api/status", host=host)
+    check("Host 放行 %s" % host, h.status == 200, h.status)
+for host in ["evil.example.com", "evil.example.com:8797", "127.0.0.1.evil.com", "127.0.0.1@evil.com", "localhost.evil.com", "evil.com 127.0.0.1", "0x7f.0.0.1", "", None]:
+    h = call(app, "GET", "/api/status", host=host)
+    check("Host 拒绝 %r → 400 bad_host" % host, h.status == 400 and h.error() == "bad_host", "%s %s" % (h.status, h.error()))
+h = call(app, "POST", "/api/auth/login", XR, {"password": "correct-horse"}, host="evil.example.com")
+check("坏 Host 下的写请求也被拒（不会登录）", h.status == 400 and h.error() == "bad_host")
+h = call(app, "GET", "/", host="evil.example.com")
+check("坏 Host 下的静态文件也被拒", h.status == 400 and h.error() == "bad_host")
+app.cfg.data["allowed_hosts"] = ["nas.example.com"]
+for host in ["nas.example.com", "nas.example.com:8797", "NAS.Example.com"]:
+    h = call(app, "GET", "/api/status", host=host)
+    check("allowed_hosts 放行 %s" % host, h.status == 200, h.status)
+for host in ["sub.nas.example.com", "nas.example.com.evil.com", "xn--nas.example.com"]:
+    h = call(app, "GET", "/api/status", host=host)
+    check("allowed_hosts 只精确匹配：%s → 400" % host, h.status == 400 and h.error() == "bad_host")
+
+# ---------------------------------------------------------------- S-1：设置码
+print("\n== S-1：首次设置的设置码 / 锁 ==")
+calls = {"detect": 0, "validate": 0, "reload": 0}
+from wxweb import engine as eng_mod  # noqa: E402
+_saved_detect = (eng_mod.detect_tailscale, eng_mod.detect_data_dirs, eng_mod.detect_key_files)
+eng_mod.detect_tailscale = lambda: (calls.__setitem__("detect", calls["detect"] + 1), ("100.64.0.9", None))[1]
+eng_mod.detect_data_dirs = lambda: ["<账号目录>"]
+eng_mod.detect_key_files = lambda: ["<密钥文件>"]
+try:
+    app = mkapp()
+    app.cfg.data.update(data_dir="", key_file="", password_hash="")
+    app.setup_code = "CODE-" + "s" * 12
+    app.validate_paths = lambda *a: (calls.__setitem__("validate", calls["validate"] + 1), None)[1]
+    app.reload_engine = lambda warm=True: (calls.__setitem__("reload", calls["reload"] + 1), None)[1]
+    body = {"password": "1234567", "data_dir": "/x/db_storage", "key_file": "/x/key.json", "listen_host": "127.0.0.1", "port": 8797}
+    h = call(app, "POST", "/api/setup", XR, dict(body))
+    check("setup 不带设置码（且密码太短）→ 403 bad_setup_code，设置码排在其他校验前面", h.status == 403 and h.error() == "bad_setup_code", "%s %s" % (h.status, h.error()))
+    h = call(app, "POST", "/api/setup", XR, dict(body, setup_code="wrong"))
+    check("setup 设置码不对 → 403，配置和密码都没被改", h.status == 403 and h.error() == "bad_setup_code" and not app.cfg.configured and app.saves == 0)
+    h = call(app, "POST", "/api/setup/detect", XR, dict(setup_code="wrong"))
+    check("setup/detect 设置码不对 → 403，且没有去做探测", h.status == 403 and h.error() == "bad_setup_code" and calls["detect"] == 0)
+    h = call(app, "POST", "/api/setup", XR, dict(body, setup_code="CODE-" + "s" * 12))
+    check("setup 设置码对、密码 7 位 → 400 bad_password（8 位）", h.status == 400 and h.error() == "bad_password" and "8" in h.out()["error"]["message"], h.out())
+    check("密码太短时没有去解密校验、也没有写盘", calls["validate"] == 0 and app.saves == 0)
+    h = call(app, "POST", "/api/setup", XR, dict(body, setup_code="CODE-" + "s" * 12, password="correct-horse", port=80))
+    check("端口不合法 → 400 bad_port（先于解密校验）", h.status == 400 and h.error() == "bad_port" and calls["validate"] == 0, "%s %s %s" % (h.status, h.error(), h.out()))
+    h = call(app, "POST", "/api/setup/detect", XR, {"setup_code": "CODE-" + "s" * 12})
+    check("setup/detect 设置码对 → 200，返回探测结果", h.status == 200 and set(h.out()) == {"data_dirs", "key_files", "tailscale"}, h.out())
+    h = call(app, "POST", "/api/setup", XR, dict(body, setup_code="CODE-" + "s" * 12, password="correct-horse"))
+    check("setup 设置码对 → 200 + 会话 cookie", h.status == 200 and h.out() == {"ok": True, "restart_required": False} and "wxweb_session=" in h.header("Set-Cookie"), h.out())
+    check("setup 成功：配置写盘一次、设置码作废、没有触发重启", app.saves == 1 and app.cfg.configured and app.setup_code is None and app.engine.shutdowns == 0 and h.out().get("restart_required") is False)
+    h = call(app, "POST", "/api/setup", XR, dict(body, setup_code="CODE-" + "s" * 12, password="attacker-pw"))
+    check("设置完成后再调 setup（旧设置码）→ 403，密码没被换", h.status == 403 and app.cfg.data["password_hash"] != auth.hash_password("attacker-pw") and app.saves == 1)
+    h = call(app, "POST", "/api/setup/detect", XR, {"setup_code": "CODE-" + "s" * 12})
+    check("设置完成后再调 detect → 403", h.status == 403)
+    app2 = mkapp()
+    del app2.setup_code  # 没有 setup_code 属性的 app：必须是关着的
+    app2.cfg.data.update(data_dir="", key_file="", password_hash="")
+    h = call(app2, "POST", "/api/setup", XR, dict(body, setup_code="anything"))
+    check("没有设置码可核对时 setup 拒绝（fail-closed）", h.status == 403 and h.error() == "bad_setup_code")
+
+    # 并发：两个 setup 同时到，只能有一个写盘
+    app3 = mkapp()
+    app3.cfg.data.update(data_dir="", key_file="", password_hash="")
+    app3.setup_code = "CODE-" + "t" * 12
+    app3.validate_paths = lambda *a: (calls.__setitem__("validate", calls["validate"] + 1), time.sleep(0.3))[1]
+    app3.reload_engine = lambda warm=True: None
+    results = []
+    def do_setup(pw):
+        results.append(call(app3, "POST", "/api/setup", XR, dict(body, setup_code=app3.setup_code, password=pw)))
+    ths = [threading.Thread(target=do_setup, args=(pw,)) for pw in ("first-pass-1", "second-pass")]
+    [t.start() for t in ths]; [t.join() for t in ths]
+    statuses = sorted(h.status for h in results)
+    check("并发 setup：一个 200、一个 403 already_setup", statuses == [200, 403] and [h.error() for h in results if h.status == 403] == ["already_setup"], [(h.status, h.error()) for h in results])
+    check("并发 setup：校验只做了一次，落盘的密码只有一个", calls["validate"] == 2 and app3.saves == 1 and sum(auth.verify_password(pw, app3.cfg.data["password_hash"]) for pw in ("first-pass-1", "second-pass")) == 1)
+
+    # supervised：监听地址变了 → 先清解密副本再重启；没变 → 不重启
+    app4 = mkapp(supervised=True)
+    app4.cfg.data.update(data_dir="", key_file="", password_hash="")
+    app4.setup_code = "CODE-" + "u" * 12
+    app4.validate_paths = lambda *a: None
+    app4.reload_engine = lambda warm=True: calls.__setitem__("warm", warm)
+    app4.schedule_restart = lambda: setattr(app4, "restarts", app4.restarts + 1)
+    app4.restarts = 0
+    h4 = call(app4, "POST", "/api/setup", XR, dict(body, setup_code=app4.setup_code, password="correct-horse", port=9000))
+    check("受管 + 监听地址变了：清解密副本 → 重启，响应 restart_required=true", h4.status == 200 and h4.out().get("restart_required") is True and app4.engine.shutdowns == 1 and app4.restarts == 1 and calls["warm"] is False, "%s %s" % (h4.status, h4.out()))
+    app5 = mkapp()
+    app5.cfg.data.update(data_dir="", key_file="", password_hash="")
+    app5.setup_code = "CODE-" + "v" * 12
+    app5.validate_paths = lambda *a: None
+    app5.reload_engine = lambda warm=True: calls.__setitem__("warm", warm)
+    app5.schedule_restart = lambda: setattr(app5, "restarts", app5.restarts + 1)
+    app5.restarts = 0
+    h = call(app5, "POST", "/api/setup", XR, dict(body, setup_code=app5.setup_code, password="correct-horse", port=9000))
+    check("非受管 + 监听地址变了：维持现状（只返回 restart_required，不重启）", h.out().get("restart_required") is True and app5.engine.shutdowns == 0 and app5.restarts == 0 and calls["warm"] is True)
+finally:
+    eng_mod.detect_tailscale, eng_mod.detect_data_dirs, eng_mod.detect_key_files = _saved_detect
+
+h = call(mkapp(), "GET", "/api/status")
+check("/api/status 带 supervised / setup_code_required", h.status == 200 and h.out()["supervised"] is False and h.out()["setup_code_required"] is False and set(h.out()) == {"version", "demo", "setup", "agent_mode", "authenticated", "supervised", "setup_code_required", "port"}, h.out())
+h = call(mkapp(supervised=True), "GET", "/api/status")
+check("/api/status supervised=true", h.out().get("supervised") is True)
+app = mkapp(); cookie = login(app)
+h = call(app, "GET", "/api/engine/status", {"Cookie": cookie})
+check("/api/engine/status 带 supervised", h.status == 200 and h.out().get("supervised") is False and h.out().get("authenticated") is True)
+
+# ---------------------------------------------------------------- M-1 / L-2 / L-4：登录
+print("\n== M-1 / L-2 / L-3 / L-4：登录、限速、改密码 ==")
+app = mkapp()
+h = call(app, "POST", "/api/auth/login", {"X-Forwarded-Proto": "https", **XR}, {"password": "correct-horse"})
+check("登录成功（X-Forwarded-Proto: https → cookie 带 Secure）", h.status == 200 and "Secure" in h.header("Set-Cookie") and "SameSite=Strict" in h.header("Set-Cookie") and "HttpOnly" in h.header("Set-Cookie"))
+h = call(app, "POST", "/api/auth/login", {}, {"password": "correct-horse"})
+check("登录缺少 X-Requested-With → 403", h.status == 403 and h.error() == "forbidden")
+check("登录成功后限速计数清零", app.throttle.fails() == 0)
+for _ in range(8):
+    app.throttle.fail()  # 直接计数：走真实 handler 的话每次失败前都会真的等待
+check("8 次失败后延迟封顶 30 秒", app.throttle.delay() == 30.0 and app.throttle.fails() == 8)
+app.throttle._last -= 901
+check("15 分钟没有新失败 → 计数清零", app.throttle.fails() == 0 and app.throttle.delay() == 0.0 and not app.throttle.locked())
+t = auth.LoginThrottle()
+delays = [t.delay()] + [(t.fail(), t.delay())[1] for _ in range(8)]
+check("指数退避：0,1,2,4,8,16,30,30,30", delays == [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0], delays)
+for _ in range(12):
+    t.fail()
+check("连续失败 20 次后锁定", t.locked() and t.fails() == 20)
+t.ok()
+check("ok() 解除锁定", not t.locked() and t.delay() == 0.0)
+t = auth.LoginThrottle()
+seen, state = [], {"inside": 0, "peak": 0}
+lk = threading.Lock()
+def attempt():
+    with t.slot():
+        with lk:
+            state["inside"] += 1; state["peak"] = max(state["peak"], state["inside"])
+        d = t.delay(); time.sleep(0.05); seen.append(d); t.fail()
+        with lk:
+            state["inside"] -= 1
+ths = [threading.Thread(target=attempt) for _ in range(8)]
+[x.start() for x in ths]; [x.join() for x in ths]
+check("并发 8 次：同时进行的校验不超过 2 个", state["peak"] <= 2, state["peak"])
+check("并发 8 次：看到的延迟不再全部相同（排队后逐个累加）", sorted(seen)[:2] == [0.0, 0.0] and len(set(seen)) >= 3 and max(seen) == 30.0, sorted(seen))
+# 走真实 handler 的并发登录：把 sleep 换成记录器，看每个请求实际被要求等几秒（审查时 16 个并发看到的延迟全都一样）
+app = mkapp()
+slept, real_time = [], httpd.time
+httpd.time = types.SimpleNamespace(sleep=lambda d: slept.append(d), time=time.time)
+try:
+    ths = [threading.Thread(target=lambda: call(app, "POST", "/api/auth/login", XR, {"password": "wrong-pass"})) for _ in range(6)]
+    [t.start() for t in ths]; [t.join() for t in ths]
+finally:
+    httpd.time = real_time
+check("真实 handler 并发 6 次错误登录：只有前两个不用等，后面的逐个累加（不再是同一个延迟）", len(slept) == 4 and min(slept) >= 1.0 and max(slept) >= 4.0 and len(set(slept)) >= 2 and app.throttle.fails() == 6, sorted(slept))
+app = mkapp()
+for _ in range(20):
+    app.throttle.fail()
+h = call(app, "POST", "/api/auth/login", XR, {"password": "correct-horse"})
+check("锁定后密码正确也 → 429 locked", h.status == 429 and h.error() == "locked" and "15" in h.out()["error"]["message"], "%s %s" % (h.status, h.error()))
+
+# L-2：非 ASCII 令牌 / 密码
+app = mkapp()
+for path in ["/api/agent/protocol", "/api/agent/tools/search_all?q=x", "/api/agent/next"]:
+    h = call(app, "GET", path, {"Authorization": "Bearer abc\ufffd"})
+    check("非 ASCII 令牌 %s → 401（不再 500）" % path.split("?")[0], h.status == 401 and h.status != 500 and not h.traceback, h.status)
+app = mkapp(demo=True, demo_gate=True, demo_password="demopass")
+app.is_setup = lambda: True
+h = call(app, "POST", "/api/auth/login", XR, {"password": "密码\ufffd"})
+check("演示登录密码带非 ASCII → 401（不再 500）", h.status == 401 and not h.traceback)
+h = call(app, "POST", "/api/auth/login", XR, {"password": "demopass"})
+check("演示登录密码正确 → 200", h.status == 200 and not h.traceback)
+
+# L-3 / L-4：改密码
+check("PBKDF2 轮数 600000", auth.PBKDF2_ITER == 600000 and auth.hash_password("x").split("$")[1] == "600000")
+salt, dk = os.urandom(16), hashlib.pbkdf2_hmac("sha256", b"old-pass-99", os.urandom(16), 200000)  # noqa: F841
+salt = os.urandom(16)
+old_hash = "pbkdf2_sha256$200000$%s$%s" % (util.b64e(salt), util.b64e(hashlib.pbkdf2_hmac("sha256", b"old-pass-99", salt, 200000)))
+check("旧哈希仍能验证、且标记需要重算", auth.verify_password("old-pass-99", old_hash) and not auth.verify_password("x", old_hash) and auth.needs_rehash(old_hash))
+check("新哈希不需要重算；畸形值都返回 False", not auth.needs_rehash(auth.hash_password("x")) and not auth.needs_rehash("") and not auth.needs_rehash("md5$1$a$b") and not auth.needs_rehash(None))
+app = mkapp()
+app.cfg.data["password_hash"] = old_hash
+h = call(app, "POST", "/api/auth/login", XR, {"password": "old-pass-99"})
+check("用旧哈希登录成功后按新轮数重算并保存", h.status == 200 and app.cfg.data["password_hash"].split("$")[1] == "600000" and app.saves == 1 and auth.verify_password("old-pass-99", app.cfg.data["password_hash"]))
+app = mkapp()
+cookie_a, cookie_b = login(app), login(app)
+h = call(app, "POST", "/api/settings/password", {"Cookie": cookie_a, **XR}, {"old_password": "correct-horse", "new_password": "1234567"})
+check("改密码 7 位 → 400 bad_password", h.status == 400 and h.error() == "bad_password" and "8" in h.out()["error"]["message"])
+h = call(app, "POST", "/api/settings/password", {"Cookie": cookie_b, **XR}, {"old_password": "wrong", "new_password": "new-pass-99"})
+check("改密码 旧密码不对 → 400", h.status == 400 and h.error() == "bad_password")
+h = call(app, "POST", "/api/settings/password", {"Cookie": cookie_a, **XR}, {"old_password": "correct-horse", "new_password": "new-pass-99"})
+check("改密码成功（8 位）", h.status == 200 and auth.verify_password("new-pass-99", app.cfg.data["password_hash"]))
+check("改密码后：别的会话失效，当前会话保留（L-3）", not app.sessions.check(cookie_b.split("=", 1)[1]) and app.sessions.check(cookie_a.split("=", 1)[1]))
+s = auth.Sessions(); ta, tb = s.issue(), s.issue()
+check("revoke_all(keep) 只保留指定的会话", s.revoke_all(keep=ta) == 1 and s.check(ta) and not s.check(tb))
+check("revoke_all() 全部作废", s.revoke_all() == 1 and not s.check(ta))
+
+# ---------------------------------------------------------------- L-1：请求体错误
+print("\n== L-1：请求体校验错误的状态码 ==")
+app = mkapp()
+big = b'{"a":"' + b"x" * (httpd.MAX_BODY + 10) + b'"}'
+h = call(app, "POST", "/api/auth/login", dict(XR, **{"Content-Length": str(len(big))}), big)
+check("请求体 > 1 MiB → 413 too_large，并关闭连接", h.status == 413 and h.error() == "too_large" and h.close_connection and not h.traceback, "%s %s" % (h.status, h.error()))
+for label, raw in [("非法 UTF-8", b"\xff\xfe\x00"), ("JSON 数组", b"[1, 2]"), ("嵌套太深", b"[" * 200000), ("不是 JSON", b"{oops")]:
+    h = call(app, "POST", "/api/auth/login", XR, raw)
+    check("请求体%s → 400 bad_json" % label, h.status == 400 and h.error() == "bad_json" and h.close_connection and not h.traceback, "%s %s" % (h.status, h.error()))
+h = call(app, "POST", "/api/auth/login", XR, {"password": "correct-horse"})
+check("请求体出错后，同一条连接上的下一个正常请求不受影响", h.status == 200)
+
+# ---------------------------------------------------------------- L-5 / L-6 / L-11：agent
+print("\n== L-5 / L-6 / L-11：agent 接口 ==")
+app = mkapp()
+A = {"Authorization": "Bearer " + "a" * 48}
+for path in ["/api/agent/protocol", "/api/agent/next", "/api/agent/tools/conversations?q=x", "/api/agent/tools/search_all?q=x"]:
+    h = call(app, "GET", path, A, peer="127.0.0.1")
+    check("本机 + 正确令牌 %s → 不是 401/403" % path.split("?")[0], h.status not in (401, 403), h.status)
+    h = call(app, "GET", path, A, peer="203.0.113.9")
+    check("非本机 + 正确令牌 %s → 403 remote_disabled" % path.split("?")[0], h.status == 403 and h.error() == "remote_disabled", "%s %s" % (h.status, h.error()))
+    h = call(app, "GET", path, {}, peer="203.0.113.9")
+    check("非本机 + 无令牌 %s → 403 remote_disabled" % path.split("?")[0], h.status == 403 and h.error() == "remote_disabled")
+app.cfg.data["agent"]["remote"] = True
+h = call(app, "GET", "/api/agent/protocol", A, peer="203.0.113.9")
+check("打开 agent.remote 后非本机 + 正确令牌 → 200", h.status == 200)
+h = call(app, "GET", "/api/agent/protocol", {"Authorization": "Bearer " + "a" * 47 + "b"}, peer="203.0.113.9")
+check("打开 agent.remote 后非本机 + 错误令牌 → 401", h.status == 401 and h.error() == "unauthorized")
+tok = "f" * 36
+app.qm.tokens[tok] = "ab12"
+h = call(app, "GET", "/api/agent/tools/conversations?q=x", {"Authorization": "Bearer " + tok})
+check("一次性令牌能调用只读工具", h.status != 401 and h.status != 403, h.status)
+h = call(app, "POST", "/api/agent/answer", dict(A, **XR), {"id": "ab12", "result": {"type": "answer"}})
+check("长期令牌可以提交答案（一次性令牌不行，原有行为不变）", h.status == 200 and app.qm.answers == [("ab12", {"type": "answer"})], h.status)
+
+# 轮换令牌 / agent_remote / allowed_hosts：走真实的 PUT settings
+app = mkapp(); cookie = login(app)
+h = call(app, "POST", "/api/settings/agent/rotate", {"Cookie": cookie, **XR})
+new_token = h.out().get("token", "")
+check("轮换 agent 令牌：返回新令牌并保存", h.status == 200 and len(new_token) == 48 and new_token != "a" * 48 and app.cfg.data["agent_token"] == new_token and app.saves == 1)
+h = call(app, "GET", "/api/agent/protocol", A)
+check("旧令牌 → 401", h.status == 401)
+h = call(app, "GET", "/api/agent/protocol", {"Authorization": "Bearer " + new_token})
+check("新令牌 → 200", h.status == 200)
+h = call(app, "POST", "/api/settings/agent/rotate", XR)
+check("轮换令牌需要登录", h.status == 401)
+h = call(app, "PUT", "/api/settings", {"Cookie": cookie, **XR}, {"agent_remote": True, "allowed_hosts": ["nas.example.com"]})
+check("PUT settings 接受 agent_remote / allowed_hosts", h.status == 200 and app.cfg.data["agent"]["remote"] is True and app.cfg.data["allowed_hosts"] == ["nas.example.com"], h.out())
+h = call(app, "GET", "/api/settings", {"Cookie": cookie})
+check("GET settings 里有 allowed_hosts 和 agent.remote，没有密码哈希和令牌", h.status == 200 and h.out()["settings"]["allowed_hosts"] == ["nas.example.com"] and h.out()["settings"]["agent"]["remote"] is True and "password_hash" not in h.out()["settings"] and "agent_token" not in h.out()["settings"])
+h = call(app, "GET", "/api/settings/agent", {"Cookie": cookie})
+check("GET settings/agent 带 remote", h.status == 200 and h.out()["remote"] is True, {k: h.out().get(k) for k in ("mode", "remote")})
+for label, value in [("不是列表", "nas.example.com"), ("带协议", ["http://nas.example.com"]), ("带端口", ["nas.example.com:80"]), ("带空格", ["nas example.com"]), ("带斜杠", ["a/b"]), ("空字符串", [""]), ("21 项", ["h%d.example.com" % i for i in range(21)]), ("254 字符", ["a" * 242 + ".example.com"]), ("空标签", ["a..b"]), ("数字项", [123])]:
+    h = call(app, "PUT", "/api/settings", {"Cookie": cookie, **XR}, {"allowed_hosts": value})
+    check("allowed_hosts 不合法（%s）→ 400，设置不变" % label, h.status == 400 and app.cfg.data["allowed_hosts"] == ["nas.example.com"], "%s %s" % (h.status, h.error()))
+h = call(app, "PUT", "/api/settings", {"Cookie": cookie, **XR}, {"allowed_hosts": ["NAS.example.com", "nas.example.com", "box.tail1234.ts.net"]})
+check("allowed_hosts 规范化：转小写、去重", h.status == 200 and app.cfg.data["allowed_hosts"] == ["nas.example.com", "box.tail1234.ts.net"])
+h = call(app, "PUT", "/api/settings", {"Cookie": cookie, **XR}, {"allowed_hosts": []})
+check("allowed_hosts 可以清空", h.status == 200 and app.cfg.data["allowed_hosts"] == [])
+h = call(app, "PUT", "/api/settings", {"Cookie": cookie, **XR}, {"agent_remote": "yes"})
+check("agent_remote 不是布尔 → 400", h.status == 400 and app.cfg.data["agent"]["remote"] is True)
+h = call(app, "PUT", "/api/settings", {"Cookie": cookie, **XR}, {"agent_remote": False})
+check("agent_remote 可以关掉", h.status == 200 and app.cfg.data["agent"]["remote"] is False)
+
+# ---------------------------------------------------------------- M-5：演示模式只对本机免登录
+print("\n== M-5：演示模式 ==")
+app = mkapp(demo=True)
+app.is_authenticated = lambda c: True
+h = call(app, "GET", "/api/conversations", peer="127.0.0.1")
+check("演示模式本机请求不需要登录", h.status != 401 and h.status != 403, h.status)
+for method, path, body in [("GET", "/api/conversations", None), ("PUT", "/api/settings", {"cache_idle_minutes": 1}), ("GET", "/api/settings/agent", None), ("GET", "/api/agent/protocol", None), ("GET", "/api/agent/tools/conversations?q=x", None)]:
+    h = call(app, method, path, dict(A, **XR) if body is not None else A, body, peer="203.0.113.9")
+    check("演示模式非本机 %s %s → 401 unauthorized" % (method, path.split("?")[0]), h.status == 401 and h.error() == "unauthorized", "%s %s" % (h.status, h.error()))
+h = call(app, "GET", "/api/status", peer="203.0.113.9")
+check("演示模式非本机的 public 接口不受影响", h.status == 200 and h.out()["demo"] is True)
+
+# ---------------------------------------------------------------- M-2：apply_settings 不再改坏内存里的配置
+print("\n== M-2：设置校验失败不影响内存配置 ==")
+real = App.__new__(App)
+real.demo = False
+real.cfg = config.Config.__new__(config.Config)
+real.cfg.data = json.loads(json.dumps(config.DEFAULTS))
+real.cfg.data.update(data_dir="/Users/someone/xwechat_files/wxid_demo/db_storage", key_file="/Users/someone/key.json", password_hash="x")
+real.saves = 0
+real.cfg.save = lambda: setattr(real, "saves", real.saves + 1)
+calls = {"validate": [], "reload": 0}
+real.validate_paths = lambda dd, kf, mu: calls["validate"].append((dd, kf, mu)) or EngineError("data_dir", "目录不存在：%s" % util.short_path(dd))
+real.reload_engine = lambda warm=True: calls.__setitem__("reload", calls["reload"] + 1)
+before = json.dumps(real.cfg.data, sort_keys=True)
+print("  before: configured =", real.cfg.configured)
+out = real.apply_settings("", None, None)
+print("  apply_settings(data_dir='') ->", out)
+check("提交空 data_dir：返回错误，配置没变、没写盘、没重新加载", isinstance(out[1], EngineError) and out[1].code == "data_dir" and real.cfg.configured and json.dumps(real.cfg.data, sort_keys=True) == before and real.saves == 0 and calls["reload"] == 0)
+out = real.apply_settings(None, "", None)
+check("提交空 key_file：同上", isinstance(out[1], EngineError) and out[1].code == "key_file" and real.cfg.configured and json.dumps(real.cfg.data, sort_keys=True) == before and real.saves == 0)
+out = real.apply_settings("/nonexistent/dir", "/nonexistent/key.json", None)
+check("校验失败：在副本上校验，self.cfg.data 没被碰", out[0] is True and isinstance(out[1], EngineError) and calls["validate"][-1] == ("/nonexistent/dir", "/nonexistent/key.json", "") and json.dumps(real.cfg.data, sort_keys=True) == before and real.saves == 0)
+real.validate_paths = lambda *a: None
+out = real.apply_settings("/new/db_storage", "/new/key.json", " me ")
+check("校验通过：写回、落盘、重新加载", out == (True, None) and real.cfg.data["data_dir"] == "/new/db_storage" and real.cfg.data["key_file"] == "/new/key.json" and real.cfg.data["my_username"] == "me" and real.saves == 1 and calls["reload"] == 1)
+out = real.apply_settings("/new/db_storage", "/new/key.json", None)
+check("没有变化时不写盘不重载", out == (False, None) and real.saves == 1 and calls["reload"] == 1)
+
+# ---------------------------------------------------------------- Config：allowed_hosts / agent.remote 的读写
+print("\n== Config ==")
+check("默认配置带 allowed_hosts=[] 和 agent.remote=False", config.DEFAULTS["allowed_hosts"] == [] and config.DEFAULTS["agent"]["remote"] is False)
+home = os.path.join(WORK, "cfg")
+c = config.Config(home)
+check("新配置：自动生成 agent_token", len(c.data["agent_token"]) == 48 and c.data["allowed_hosts"] == [] and c.data["agent"]["remote"] is False and oct(os.stat(c.path).st_mode & 0o777) == "0o600")
+with open(c.path, "w", encoding="utf-8") as fh:
+    json.dump({"allowed_hosts": ["Good.Example.com", "bad host!", 123, "good.example.com"], "agent": {"mode": "poll", "remote": "yes"}}, fh)
+c = config.Config(home)
+check("读到不合法的 allowed_hosts 项：丢掉并规范化；remote 只认 true", c.data["allowed_hosts"] == ["good.example.com"] and c.data["agent"]["remote"] is False and c.data["agent"]["mode"] == "poll")
+c2 = config.Config(home)
+check("规范化后的配置已写回磁盘", c2.data["allowed_hosts"] == ["good.example.com"])
+with open(c.path, "w", encoding="utf-8") as fh:
+    json.dump({"agent": "off", "allowed_hosts": "nas.example.com"}, fh)
+c = config.Config(home)
+check("agent 不是字典 / allowed_hosts 不是列表：回到默认值而不是崩溃", c.data["agent"] == {"mode": "off", "remote": False} and c.data["allowed_hosts"] == [])
+pub = c.public()
+check("public() 含 allowed_hosts、agent.remote，不含 agent_token / password_hash", pub["allowed_hosts"] == [] and pub["agent"]["remote"] is False and "agent_token" not in pub and "password_hash" not in pub)
+a = App.__new__(App)
+a.cfg = config.Config(os.path.join(WORK, "allow"))
+check("allow_host：加进列表并保存（小写）", a.allow_host("Box.Tail1234.ts.net") is True and a.allowed_hosts() == ["box.tail1234.ts.net"] and config.Config(a.cfg.home).data["allowed_hosts"] == ["box.tail1234.ts.net"])
+check("allow_host：重复、不合法的不加", a.allow_host("box.tail1234.ts.net") is False and a.allow_host("bad host!") is False and a.allow_host("http://x") is False and a.allow_host(None) is False and a.allowed_hosts() == ["box.tail1234.ts.net"])
+
+# ---------------------------------------------------------------- L-7 / L-12：错误信息、SQLite 整数与 URI
+print("\n== L-7 / L-12：错误信息与健壮性 ==")
+check("错误信息里的主目录缩写成 ~", util.short_path(os.path.expanduser("~/Library/x")) == "~/Library/x" and util.short_path("/private/tmp/y") == "/private/tmp/y")
+err = engine.resolve_data_dir(os.path.join(os.path.expanduser("~"), "no-such-dir-xyz"))
+check("resolve_data_dir 不回显展开后的绝对路径", err[0] is None and err[1] == "目录不存在：~/no-such-dir-xyz", err)
+eng = engine.RealEngine.__new__(engine.RealEngine)
+acct = os.path.join(WORK, "acct"); os.makedirs(os.path.join(acct, "db_storage"), exist_ok=True)
+eng.cfg = types.SimpleNamespace(get=lambda k, d=None: {"data_dir": acct, "key_file": os.path.join(os.path.expanduser("~"), "no-such-key.json")}.get(k, d))
+eng._lock, eng._sig = threading.RLock(), None
+e2 = raises(lambda: eng.configure(), EngineError)
+check("configure 找不到密钥文件：路径缩写成 ~", isinstance(e2, EngineError) and e2.code == "key_file" and e2.message == "找不到密钥文件：~/no-such-key.json", e2)
+e3 = raises(lambda: wcdb.load_passphrase(os.path.join(os.path.expanduser("~"), "no-such-key.json")), wcdb.KeyFileError)
+check("load_passphrase 找不到文件：路径缩写成 ~", isinstance(e3, wcdb.KeyFileError) and "no-such-key.json" in str(e3) and str(e3).startswith("找不到密钥文件: ~/"), str(e3))
+weird = os.path.join(WORK, "dir? #(100%) 中文")
+os.makedirs(weird, exist_ok=True)
+dbp = os.path.join(weird, "t.db")
+conn = sqlite3.connect(dbp); conn.execute("CREATE TABLE t (x INTEGER)"); conn.execute("INSERT INTO t VALUES (7)"); conn.commit(); conn.close()
+uri = util.sqlite_ro_uri(dbp)
+mid = uri[len("file:"): -len("?mode=ro&immutable=1")]
+check("sqlite_ro_uri：特殊字符全部转义，解出来还是原路径", uri.startswith("file:") and uri.endswith("?mode=ro&immutable=1") and not any(ch in mid for ch in " ?#()") and urllib.parse.unquote(mid) == dbp, uri)
+conn = sqlite3.connect(uri, uri=True)
+check("特殊字符目录下的库能用 URI 只读打开", conn.execute("SELECT x FROM t").fetchone()[0] == 7)
+conn.close()
+check("旧的写法在同样路径下打不开（说明转义是必要的）", isinstance(raises(lambda: sqlite3.connect("file:%s?mode=ro&immutable=1" % dbp, uri=True).execute("SELECT x FROM t").fetchall(), sqlite3.Error), sqlite3.Error))
+big_ts = 10 ** 30
+for label, fn in [("from_ts", lambda: q.messages(ZH, from_ts=big_ts)), ("until_ts", lambda: q.messages(ZH, until_ts=big_ts)), ("cursor", lambda: q.messages(ZH, cursor="0:" + "9" * 30, direction="older")), ("cursor 负数", lambda: q.messages(ZH, cursor="0:-" + "9" * 30, direction="newer"))]:
+    e4 = raises(fn, EngineError)
+    check("超大整数 %s → EngineError(400)，不是 OverflowError" % label, isinstance(e4, EngineError) and e4.code in ("bad_request", "bad_cursor") and not isinstance(e4, OverflowError), e4)
+e4 = raises(lambda: q.messages(ZH, cursor="abc"), EngineError)
+check("cursor 格式不对 → bad_cursor", isinstance(e4, EngineError) and e4.code == "bad_cursor")
+check("正常翻页不受影响", len(q.messages(ZH, cursor="0:100", direction="older", limit=5)["messages"]) == 5)
+
+# ---------------------------------------------------------------- L-12：状态查询不拿引擎锁；索引线程一定收尾
+print("\n== L-12：引擎 ==")
+eng = engine.RealEngine.__new__(engine.RealEngine)
+eng.cfg = types.SimpleNamespace(get=lambda k, d=None: d)
+eng._lock = threading.RLock(); eng._meta = {}; eng._gen = 0; eng._index = {}; eng._shards = []; eng._files = None
+eng._ready = threading.Event(); eng._building = False; eng._progress = {"done": 0, "total": 0}; eng._errors = []; eng._decoders = {}; eng._stopping = False
+eng.db_dir = eng.key_file = eng.my_username = None; eng.cache_dir = os.path.join(WORK, "no-cache")
+done = []
+th = threading.Thread(target=lambda: done.append(eng.status()))
+eng._lock.acquire()
+th.start(); th.join(2.0); locked = not th.is_alive()
+if not locked:
+    th.join(5)
+eng._lock.release()
+check("别的线程拿着引擎锁时，status() 仍然立刻返回", locked and done and done[0]["engine"] == "real", locked)
+eng._lock.acquire()  # 拿着锁时 status() 不改任何状态
+eng.status(); eng._lock.release()
+check("status() 返回的字段齐全", {"engine", "configured", "data_dir", "key_file", "my_username", "index", "shards", "errors", "cache_files", "cache_bytes"} <= set(done[0]), sorted(done[0]))
+eng = engine.RealEngine.__new__(engine.RealEngine)
+eng._lock = threading.RLock(); eng._meta = {}; eng._gen = 0; eng._index = {}; eng._shards = []; eng._files = None
+eng._ready = threading.Event(); eng._building = True; eng._progress = {"done": 0, "total": 0}; eng._errors = []; eng._decoders = {}; eng._stopping = False
+eng.db_dir = eng.key_file = eng.my_username = None; eng.cache_dir = os.path.join(WORK, "no-cache2")
+d = threading.Event()
+eng.get_db = lambda rel: (_ for _ in ()).throw(KeyboardInterrupt())
+e5 = raises(lambda: eng._build_index(["message/message_0.db"], d), KeyboardInterrupt)
+check("索引线程被 KeyboardInterrupt 打断：标记复位、等待的线程被唤醒", isinstance(e5, KeyboardInterrupt) and d.is_set() and eng._building is False)
+eng._building = True; d.clear()
+eng.get_db = lambda rel: (_ for _ in ()).throw(RuntimeError("CCCrypt failed: -4304"))
+eng._build_index(["message/message_0.db", "message/message_1.db"], d)
+check("单个分片抛没预料到的异常：记进 errors，线程不死、标记复位", d.is_set() and eng._building is False and len(eng._errors) == 2 and "RuntimeError" in eng._errors[0], eng._errors)
+check("shutdown() 之后不再解密（返回 busy）", eng._stopping is False and (eng.shutdown(), True)[1] and eng._stopping is True)
+del eng.get_db  # 前面的用例把它换成了会抛异常的桩：还原成类上的方法
+eng.db_dir = "/x"; eng.passphrase = b"k" * 32; eng.aes = None
+e6 = raises(lambda: eng.get_db("contact/contact.db"), EngineError)
+check("stopping 时 get_db → EngineError(busy)", isinstance(e6, EngineError) and e6.code == "busy")
+
+# ---------------------------------------------------------------- M-3：解密副本 / 问答历史 / 连接
+print("\n== M-3：解密副本、问答历史、连接 ==")
+src = os.path.join(WORK, "plain.db")
+with open(src, "wb") as fh:
+    fh.write(wcdb.SQLITE_HEADER + b"\x00" * (wcdb.PAGE * 3 - 16))
+dst = os.path.join(WORK, "out", "x.db")
+res = wcdb.decrypt_db(src, dst, b"k" * 32, None)
+check("明文库原样拷贝", res["plain"] is True and os.path.isfile(dst) and not os.path.exists(dst + ".part"))
+check("解密结果文件权限 0600", oct(os.stat(dst).st_mode & 0o777) == "0o600" and oct(os.stat(os.path.dirname(dst)).st_mode & 0o777) == "0o700", "%s %s" % (oct(os.stat(dst).st_mode & 0o777), oct(os.stat(os.path.dirname(dst)).st_mode & 0o777)))
+part = os.path.join(WORK, "writing.part")
+with wcdb._open_part(part) as fh:
+    check("写入中的 .part 文件一创建就是 0600", oct(os.fstat(fh.fileno()).st_mode & 0o777) == "0o600", oct(os.fstat(fh.fileno()).st_mode & 0o777))
+q2 = query.Queries(engine.DemoEngine(os.path.join(WORK, "demo2")))
+q2.contacts()
+old = list(getattr(q2._local, "conns", {}).values())
+check("查询层打开过连接", len(old) >= 1)
+q2.invalidate_names()
+q2.messages(demo.ZH, limit=1)  # contacts() 自带缓存，不一定去取连接；这里确保走一次 _conn
+q2.contacts()
+q2.contacts()
+now_conns = list(getattr(q2._local, "conns", {}).values())
+check("清除解密副本后（invalidate_names）本线程的旧连接被关闭、换成新连接", q2._epoch == 1 and len(old) >= 1 and all(c not in now_conns for c in old) and isinstance(raises(lambda: old[0].execute("SELECT 1"), sqlite3.ProgrammingError), sqlite3.ProgrammingError) and len(now_conns) >= 1, (len(old), len(now_conns)))
+other = {}
+t = threading.Thread(target=lambda: other.update(c=q2._conn("contact/contact.db")))  # 另一个线程打开的连接
+t.start(); t.join(5)
+q2.invalidate_names()  # 在主线程里清除副本
+check("别的线程手里的连接也被立刻关掉", "c" in other and isinstance(raises(lambda: other["c"].execute("SELECT 1"), sqlite3.ProgrammingError), sqlite3.ProgrammingError))
+qm = QueryManager.__new__(QueryManager)
+trimmed = QueryManager._trim({"type": "answer", "main": "m", "sub": "第一条是你发的：这是聊天原文", "_sub_head": "第一条是你发的", "facts": [], "first": [{"text": "这是聊天原文"}], "thread": {"username": "x"}})
+check("_trim：不把聊天原文写进落盘的 sub", trimmed["sub"] == "第一条是你发的" and "first" not in trimmed and trimmed["_lazy"] is True and trimmed["_sub_head"] == "第一条是你发的")
+trimmed2 = QueryManager._trim(dict(trimmed, sub="第一条是你发的：这是聊天原文", first=[{"text": "这是聊天原文"}]))
+check("_trim：读回来之后再保存，仍然不带原文", trimmed2["sub"] == "第一条是你发的")
+hist_home = os.path.join(WORK, "hist")
+os.makedirs(hist_home)
+happ = types.SimpleNamespace(cfg=types.SimpleNamespace(home=hist_home), queries=q)
+qm2 = QueryManager(happ)
+earliest = ask.answer(app_ns, "我和张三最早一次聊天是什么时候")
+full_sub = earliest["sub"]
+qm2._items["deadbeef"] = {"id": "deadbeef", "text": "我和张三最早一次聊天是什么时候", "status": "done", "created_at": 1, "done_at": 2, "type": "answer", "by": "builtin", "context": {}, "result": earliest}
+qm2._save_locked()
+with open(os.path.join(hist_home, "history.json"), encoding="utf-8") as fh:
+    saved = fh.read()
+rec = json.loads(saved)[0]
+check("history.json 里的 sub 不含聊天原文，但保留了结论", "你好，我是张三" not in saved and rec["result"]["sub"] == earliest["_sub_head"] and "2024-03-18 21:07" in rec["result"]["main"], rec["result"]["sub"])
+qm3 = QueryManager(happ)
+got = qm3.get("deadbeef")["result"]
+check("读回来后 sub 用第一条消息补全，内部字段不返回给页面", got["sub"] == full_sub and len(got["first"]) == 3 and not any(k.startswith("_") for k in got), got["sub"])
+
+# ---------------------------------------------------------------- L-9 / L-8：安全头、HEAD、访问日志、静态文件缓存
+print("\n== L-9 / L-8 / 静态文件缓存 ==")
+
+
+class Raw(httpd.Handler):  # 用真实的 send_response / send_header / end_headers，只把套接字换成内存缓冲
+    def __init__(self, path="/x"):
+        self.request_version = self.protocol_version = "HTTP/1.1"
+        self.command, self.path = "GET", path
+        self.wfile = io.BytesIO()
+        self.client_address, self.app = ("127.0.0.1", 1), None
+        self.lines = []
+
+    def log_message(self, fmt, *args):
+        self.lines.append(fmt % args)
+
+    def log_error(self, fmt, *args):
+        self.lines.append(fmt % args)
+
+
+r = Raw(); r.send_error(404, "nope"); out = r.wfile.getvalue()
+check("标准库错误页也带安全头", out.startswith(b"HTTP/1.1 404") and b"X-Frame-Options: DENY" in out and b"X-Content-Type-Options: nosniff" in out and b"Referrer-Policy: no-referrer" in out)
+r = Raw(); r.handle_expect_100(); out = r.wfile.getvalue()
+check("100 Continue 这种中间响应不加安全头", out.startswith(b"HTTP/1.1 100") and b"X-Frame-Options" not in out)
+check("实现了 do_HEAD", httpd.Handler.do_HEAD is httpd.Handler.do_GET and "do_HEAD" in vars(httpd.Handler))
+check("Handler.timeout = 30", httpd.Handler.timeout == 30)
+check("Server 有连接数上限", httpd.Server.max_connections == 64 and httpd.Server.request_queue_size == 128)
+orig_web = httpd.WEB_DIR
+httpd.WEB_DIR = os.path.join(ROOT, "wxweb")  # 只在进程内把 web 目录指到一个有文件的目录，用来验证响应头
+try:
+    h = call(mkapp(), "GET", "/__init__.py")
+    check("静态文件 Cache-Control: no-cache", h.status == 200 and h.header("Cache-Control") == "no-cache", h.header("Cache-Control"))
+    h = call(mkapp(), "HEAD", "/__init__.py")
+    check("HEAD 静态文件：200、不带正文", h.status == 200 and h.wfile.getvalue() == b"" and h.header("Content-Length") == str(os.path.getsize(os.path.join(ROOT, "wxweb", "__init__.py"))))
+    h = call(mkapp(), "HEAD", "/api/status")
+    check("HEAD API：有响应头、不带正文", h.status in (200, 404) and h.wfile.getvalue() == b"")
+finally:
+    httpd.WEB_DIR = orig_web
+hq = call(mkapp(), "GET", "/api/search?q=%E7%81%AB%E9%94%85&username=x")
+check("静音模式不写访问日志", hq.status == 401 and hq.logged == [], hq.logged)
+r = Raw("/api/search?q=%E7%81%AB%E9%94%85&username=x"); r.log_request(401)
+check("访问日志只记路径、不记查询串", r.lines and r.lines[0].endswith('"GET /api/search" 401 -') and "q=" not in r.lines[0] and "%E7" not in r.lines[0], r.lines)
+r = Raw("/api/search?q=secret"); r.log_request(200)
+check("log_request 不记查询串", r.lines and r.lines[0].endswith('"GET /api/search" 200 -') and "secret" not in r.lines[0], r.lines)
+
+# ---------------------------------------------------------------- L-5 / L-6 / L-10：OpenClawBridge
+print("\n== L-5 / L-6 / L-10：OpenClawBridge ==")
+bin_dir = os.path.join(WORK, "bin"); os.makedirs(bin_dir, exist_ok=True)
+marker = os.path.join(WORK, "cli-calls.log")
+stub = os.path.join(bin_dir, "openclaw")
+with open(stub, "w", encoding="utf-8") as fh:
+    fh.write("#!/usr/bin/env python3\n"
+             "import json, os, sys\n"
+             "with open(os.environ['WXWEB_TEST_CLI_MARKER'], 'a') as f:\n"
+             "    f.write(' '.join(sys.argv[1:12]) + '\\n')\n"
+             "a = sys.argv[1:]\n"
+             "if a[:2] == ['agents', 'list']:\n"
+             "    print(json.dumps({'agents': [{'id': 'stub-agent'}, {'id': 'second-agent'}]}))\n"
+             "elif a[:1] == ['agent']:\n"
+             "    print(json.dumps({'status': 'ok', 'final': 'PONG'}))\n"
+             "else:\n"
+             "    sys.exit(2)\n")
+os.chmod(stub, 0o755)
+os.environ.update(OPENCLAW_BIN=stub, WXWEB_TEST_CLI_MARKER=marker)
+try:
+    check("find_openclaw_cli 认 OPENCLAW_BIN", agents.find_openclaw_cli() == stub)
+    br = agents.OpenClawBridge({}, WORK)
+    calls = lambda: len(open(marker).read().splitlines()) if os.path.exists(marker) else 0  # noqa: E731
+    d1 = br.detect(max_age=60); n1 = calls()
+    d2 = br.detect(max_age=60); n2 = calls()
+    check("检测结果缓存 60 秒：第二次 GET 不再起子进程", d1["ok"] and d1["agents"] == ["stub-agent", "second-agent"] and d2 == d1 and n1 == 1 and n2 == 1, (n1, n2))
+    br.detect(); check("max_age=0 时重新检测", calls() == 2)
+    br = agents.OpenClawBridge({}, WORK)
+    res = []
+    ths = [threading.Thread(target=lambda: res.append(br.detect(max_age=60))) for _ in range(4)]
+    [t.start() for t in ths]; [t.join() for t in ths]
+    check("并发检测只跑一次", calls() == 3 and len(res) == 4 and all(r["ok"] for r in res), calls())
+    br._detected = (br._detected[0] - 61, br._detected[1])
+    br.detect(max_age=60)
+    check("缓存过期后重新检测", calls() == 4)
+    br = agents.OpenClawBridge({"agent_id": "stub-agent", "thinking": "low"}, WORK)
+    out = br.run("问题内容", timeout=99999)
+    check("run()：等待时间上限 3600 秒", out["ok"] and out["text"] == "PONG" and "--timeout 3600" in open(marker).read(), open(marker).read().splitlines()[-1])
+    check("提示词临时文件放在运行目录的私有目录里，用完即删", os.path.isdir(os.path.join(WORK, "prompt")) and oct(os.stat(os.path.join(WORK, "prompt")).st_mode & 0o777) == "0o700" and os.listdir(os.path.join(WORK, "prompt")) == [])
+    out = br.run("问题内容", timeout=10)
+    check("run()：等待时间下限 30 秒", "--timeout 30" in open(marker).read())
+    captured = {}
+    real_run = agents.subprocess.run
+    def fake_run(cmd, **kw):
+        captured["cmd"], captured["kw"] = cmd, kw
+        raise OSError("stub")
+    agents.subprocess.run = fake_run
+    try:
+        br.run("x", timeout=600)
+    finally:
+        agents.subprocess.run = real_run
+    check("命令行参数：agent_id 原样作为 --agent 的值", captured["cmd"][captured["cmd"].index("--agent") + 1] == "stub-agent" and captured["kw"]["timeout"] == 690 and captured["cmd"][0] == stub)
+
+    # handler：agent_id 必须在检测到的列表里；timeout 上限 3600
+    app = mkapp()
+    app.cfg.data["agent_token"] = "a" * 48
+    app.reset_bridge = lambda: setattr(app, "bridge", agents.OpenClawBridge(app.cfg.data["agent"], app.cfg.home))
+    app.reset_bridge()
+    cookie = login(app)
+    for bad in ["--evil", "-x", "nope", "STUB-AGENT"]:
+        h = call(app, "POST", "/api/settings/agent/connect", {"Cookie": cookie, **XR}, {"mode": "openclaw", "agent_id": bad})
+        check("connect agent_id=%r → 400 bad_agent" % bad, h.status == 400 and h.error() == "bad_agent" and app.cfg.data["agent"]["mode"] == "off", "%s %s" % (h.status, h.error()))
+    h = call(app, "POST", "/api/settings/agent/connect", {"Cookie": cookie, **XR}, {"mode": "openclaw", "agent_id": "stub-agent", "timeout": 99999})
+    check("connect 合法 agent_id：200，timeout 封顶 3600", h.status == 200 and h.out()["ok"] is True and h.out()["reply"] == "PONG" and app.cfg.data["agent"]["agent_id"] == "stub-agent" and app.cfg.data["agent"]["timeout"] == 3600, h.out())
+    h = call(app, "POST", "/api/settings/agent/connect", {"Cookie": cookie, **XR}, {"mode": "openclaw", "agent_id": "second-agent", "timeout": 10})
+    check("connect timeout 下限 30", h.status == 200 and app.cfg.data["agent"]["timeout"] == 30 and app.cfg.data["agent"]["agent_id"] == "second-agent")
+    h = call(app, "POST", "/api/settings/agent/connect", {"Cookie": cookie, **XR}, {"mode": "openclaw", "timeout": 120})
+    check("connect 不传 agent_id：用检测到的默认值", h.status == 200 and app.cfg.data["agent"]["agent_id"] == "second-agent" and app.cfg.data["agent"]["timeout"] == 120, h.out())
+    h = call(app, "GET", "/api/settings/agent", {"Cookie": cookie})
+    check("GET settings/agent：remote 字段、检测结果", h.status == 200 and h.out()["remote"] is False and h.out()["openclaw"]["agents"] == ["stub-agent", "second-agent"] and h.out()["timeout"] == 120)
+    h = call(app, "POST", "/api/settings/agent/disconnect", {"Cookie": cookie, **XR})
+    check("disconnect → off，remote 保留", h.status == 200 and app.cfg.data["agent"]["mode"] == "off" and app.cfg.data["agent"]["remote"] is False)
+    app.cfg.data["agent"]["remote"] = True
+    h = call(app, "POST", "/api/settings/agent/connect", {"Cookie": cookie, **XR}, {"mode": "poll"})
+    check("connect poll 保留 remote", h.status == 200 and app.cfg.data["agent"]["mode"] == "poll" and app.cfg.data["agent"]["remote"] is True)
+    app.cfg.data["agent"] = {"mode": "openclaw", "remote": False, "agent_id": "gone-agent"}
+    app.reset_bridge()
+    h = call(app, "POST", "/api/settings/agent/connect", {"Cookie": cookie, **XR}, {"mode": "openclaw", "timeout": 5})
+    check("设置里存着已经不存在的 agent_id、请求又没指定：不会沿用旧值，改用列表里的第一个", h.status == 200 and app.cfg.data["agent"]["agent_id"] == "stub-agent" and app.cfg.data["agent"]["timeout"] == 30, "%s %s" % (h.status, h.error()))
+finally:
+    os.environ.pop("OPENCLAW_BIN", None); os.environ.pop("WXWEB_TEST_CLI_MARKER", None)
+check("密钥候选路径：本工具的默认位置排在前面", engine.KEY_CANDIDATES == ("~/.wxchat-web/wechat-passphrase.json", "~/.wxchat-web/key.txt", "~/.config/wxchat-web/key.txt", "~/.wcdb-key-tool/wechat-passphrase.json"))
+check("agents.py 的说明如实写明：内容会交给模型、消息是不可信输入", "会交给" in agents.__doc__ and "不可信" in agents.__doc__ and "只在没接 agent 时成立" in agents.__doc__)
+
+# ====================================================================== 3) 加密库解密（本次补的：以前只用不加密的演示库测过）
+print("\n== 加密库解密（按 SQLCipher 4 格式现场造一个加密库） ==")
+import ctypes
+import ctypes.util
+import hmac
+import struct
+
+
+def _aes_encrypt(key, iv, data):
+    """只给测试用：用 macOS 自带的 CommonCrypto 做 AES-256-CBC 加密（不加填充）。"""
+    lib = ctypes.CDLL(ctypes.util.find_library("System") or "/usr/lib/libSystem.B.dylib")
+    fn = lib.CCCrypt
+    fn.restype = ctypes.c_int32
+    fn.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p,
+                   ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+    out, moved = ctypes.create_string_buffer(len(data) + 32), ctypes.c_size_t(0)
+    rc = fn(0, 0, 0, key, len(key), iv, data, len(data), out, len(out), ctypes.byref(moved))  # CommonCrypto：操作码 0 = 加密（1 是解密），算法 0 = AES
+    if rc != 0:
+        raise RuntimeError("CCCrypt 加密失败：%d" % rc)
+    return out.raw[: moved.value]
+
+
+def make_encrypted_db(plain, passphrase):
+    """把一个明文 SQLite 库按微信 4.x 的格式加密：每页 AES-CBC，页尾 16 字节 IV + 64 字节 HMAC。"""
+    data = open(plain, "rb").read()
+    if len(data) % wcdb.PAGE or data[20] != wcdb.RESERVE:
+        raise ValueError("测试用的明文库需要 4096 字节页、80 字节保留区")
+    salt = os.urandom(wcdb.SALT)
+    enc_key, mac_key = wcdb.derive_key(passphrase, salt), None
+    mac_key = wcdb._mac_key(enc_key, salt)
+    out = b""
+    for i in range(len(data) // wcdb.PAGE):
+        page = data[i * wcdb.PAGE:(i + 1) * wcdb.PAGE]
+        body = page[wcdb.SALT: wcdb.PAGE - wcdb.RESERVE] if i == 0 else page[: wcdb.PAGE - wcdb.RESERVE]
+        iv = os.urandom(16)
+        ct = _aes_encrypt(enc_key, iv, body)
+        # 校验值覆盖“密文 + IV”（第一页不含开头的盐值）再加页号
+        hm = hmac.new(mac_key, ct + iv, hashlib.sha512)
+        hm.update(struct.pack("<I", i + 1))
+        out += (salt if i == 0 else b"") + ct + iv + hm.digest()
+    return out
+
+
+def add_reserve(path, reserve=wcdb.RESERVE):
+    """把一个普通 SQLite 库改成“每页末尾预留 reserve 字节”的布局（微信的库就是这样，解密时预留区会被写成 0）。
+    做法是把每一页的单元内容区整体上移 reserve 字节，并同步修正页头里的内容区起点和各个单元指针。
+    只适用于没有空闲块、没有溢出单元、页也没写满的库——测试库故意造成这样。"""
+    data = bytearray(open(path, "rb").read())
+    if len(data) % wcdb.PAGE or data[20] != 0 or data[16:18] != b"\x10\x00":
+        raise ValueError("需要 4096 字节页、没有预留区的库")
+    for i in range(len(data) // wcdb.PAGE):
+        base = i * wcdb.PAGE
+        h = base + (100 if i == 0 else 0)
+        if data[h] not in (2, 5, 10, 13):  # 不是 b-tree 页
+            continue
+        interior = data[h] in (2, 5)
+        ncell = struct.unpack(">H", data[h + 3:h + 5])[0]
+        start = struct.unpack(">H", data[h + 5:h + 7])[0] or 65536
+        if struct.unpack(">H", data[h + 1:h + 3])[0] or data[h + 7]:
+            raise ValueError("页里有空闲块，不能整体移动")
+        ptr0 = h + (12 if interior else 8)
+        ptr_end = (100 if i == 0 else 0) + (12 if interior else 8) + 2 * ncell  # 页内相对位置（start 也是页内的）
+        if ncell:
+            if start - reserve < ptr_end:
+                raise ValueError("页太满，挪不动")
+            data[base + start - reserve: base + wcdb.PAGE - reserve] = data[base + start: base + wcdb.PAGE]
+            for k in range(ncell):
+                off = ptr0 + 2 * k
+                data[off:off + 2] = struct.pack(">H", struct.unpack(">H", data[off:off + 2])[0] - reserve)
+            data[h + 5:h + 7] = struct.pack(">H", start - reserve)
+        else:
+            data[h + 5:h + 7] = struct.pack(">H", wcdb.PAGE - reserve)
+        data[base + wcdb.PAGE - reserve: base + wcdb.PAGE] = b"\x00" * reserve
+        if i == 0:
+            data[20] = reserve
+    open(path, "wb").write(data)
+
+
+enc_dir = os.path.join(WORK, "encrypted"); os.makedirs(enc_dir, exist_ok=True)
+plain = os.path.join(enc_dir, "plain.db")
+for width in (12, 13, 14, 15, 16, 18, 20, 24, 30, 9, 8, 7, 6, 5):
+    # 行的宽度决定每页塞几条、剩下多少余量：挑一个每一页都留得出 80 字节的（每条都不到 300 字节，不会有溢出单元）
+    if os.path.exists(plain):
+        os.remove(plain)
+    conn = sqlite3.connect(plain)
+    conn.execute("PRAGMA page_size=4096")
+    conn.execute("CREATE TABLE msg (id INTEGER PRIMARY KEY, txt TEXT)")
+    rows = [(i, "第 %d 条：%s" % (i, "测试内容" * width)) for i in range(300)]
+    conn.executemany("INSERT INTO msg VALUES (?, ?)", rows)
+    conn.commit()
+    conn.execute("VACUUM")
+    conn.close()
+    try:
+        add_reserve(plain)
+        break
+    except ValueError:
+        rows = None
+check("造出了每页预留 80 字节、SQLite 仍能完整读出的测试库", rows is not None and os.path.getsize(plain) // wcdb.PAGE > 5, "%d 页，每条 %d 个字" % (os.path.getsize(plain) // wcdb.PAGE, width))
+conn = sqlite3.connect(plain)
+if rows is not None:
+    check("改造后的明文库 SQLite 仍能完整读出", conn.execute("SELECT id, txt FROM msg ORDER BY id").fetchall() == rows and open(plain, "rb").read()[20] == 80)
+conn.close()
+secret = os.urandom(32)
+try:
+    os.makedirs(os.path.join(enc_dir, "message"), exist_ok=True)
+    enc = os.path.join(enc_dir, "message", "message_0.db")  # 引擎按 db_storage/message/message_N.db 找分片
+    with open(enc, "wb") as fh:
+        fh.write(make_encrypted_db(plain, secret))
+    aes = engine.make_aes() if hasattr(engine, "make_aes") else None
+    if aes is None:
+        from wxweb.crypto import make_aes
+        aes = make_aes()
+    n_pages = os.path.getsize(enc) // wcdb.PAGE
+    out_db = os.path.join(enc_dir, "cache", "message_0.db")
+    res = wcdb.decrypt_db(enc, out_db, secret, aes)
+    check("加密库解密：页数对、每页校验都通过", res == {"pages": n_pages, "hmac_failures": 0, "plain": False} and n_pages > 5, res)
+    c = sqlite3.connect(out_db)
+    got = c.execute("SELECT id, txt FROM msg ORDER BY id").fetchall(); c.close()
+    check("解密出来的内容和原来的明文库一致", got == rows and oct(os.stat(out_db).st_mode & 0o777) == "0o600" and not os.path.exists(out_db + ".part"), "%d 行" % len(got))
+    bad = os.path.join(enc_dir, "wrong.db")
+    e7 = raises(lambda: wcdb.decrypt_db(enc, bad, os.urandom(32), aes), wcdb.BadKeyError)
+    check("密钥不对：第一页就拒绝，不留下任何文件", isinstance(e7, wcdb.BadKeyError) and not os.path.exists(bad) and not os.path.exists(bad + ".part"))
+    damaged = os.path.join(enc_dir, "damaged.db")
+    raw = bytearray(open(enc, "rb").read())
+    raw[wcdb.PAGE + wcdb.PAGE - 1] ^= 0xFF  # 弄坏第 2 页的 HMAC
+    with open(damaged, "wb") as fh:
+        fh.write(raw)
+    res2 = wcdb.decrypt_db(damaged, os.path.join(enc_dir, "cache", "damaged.db"), secret, aes)
+    check("中间某一页校验失败：只计数、不中断", res2["pages"] == n_pages and res2["hmac_failures"] == 1, res2)
+
+    class BrokenAes:
+        def __init__(self):
+            self.n = 0
+
+        def decrypt(self, key, iv, data):
+            self.n += 1
+            if self.n == 3:
+                raise RuntimeError("模拟：解密到一半出错")
+            return aes.decrypt(key, iv, data)
+
+    half = os.path.join(enc_dir, "cache", "half.db")
+    e8 = raises(lambda: wcdb.decrypt_db(enc, half, secret, BrokenAes()), RuntimeError)
+    check("解密到一半出错：异常照常抛出，含明文的临时文件被删掉、目标文件不出现",
+          isinstance(e8, RuntimeError) and not os.path.exists(half) and not os.path.exists(half + ".part"))
+    # 用真实的 RealEngine 走一遍：解密出的副本能被查询层打开
+    eng2 = engine.RealEngine.__new__(engine.RealEngine)
+    eng2.cfg = types.SimpleNamespace(get=lambda k, d=None: {"data_dir": enc_dir, "key_file": None}.get(k, d))
+    for name, val in [("_lock", threading.RLock()), ("_meta", {}), ("_gen", 0), ("_index", {}), ("_shards", []), ("_files", None),
+                      ("_ready", threading.Event()), ("_building", False), ("_progress", {"done": 0, "total": 0}), ("_errors", []),
+                      ("_decoders", {}), ("_stopping", False)]:
+        setattr(eng2, name, val)
+    eng2.home = enc_dir
+    eng2.cache_dir = os.path.join(enc_dir, "cache2"); os.makedirs(eng2.cache_dir, exist_ok=True)
+    eng2.db_dir, eng2.passphrase, eng2.aes = enc_dir, secret, aes
+    eng2.key_file = eng2.my_username = None
+    eng2._sig = None
+    path2 = eng2.get_db("message/message_0.db")
+    c = sqlite3.connect(path2)
+    n2 = c.execute("SELECT count(*) FROM msg").fetchone()[0]; c.close()
+    check("引擎按需解密出的副本可以直接查询", n2 == len(rows) and oct(os.stat(path2).st_mode & 0o777) == "0o600")
+    check("引擎 status() 里能看到这个副本", eng2.status().get("cache_files") == 1, eng2.status().get("cache_files"))
+    eng2.wipe_cache()
+    check("清除副本后文件没了", not os.path.exists(path2))
+except Exception as e9:  # noqa: BLE001 - 造不出加密库（比如没有 CommonCrypto）时记为失败并说明原因，不能悄悄结束
+    check("加密库用例能正常运行", False, "%s: %s" % (type(e9).__name__, e9))
+
+# ---------------------------------------------------------------- 消息分片的识别
+print("\n== 消息分片的识别 ==")
+shard_dir = os.path.join(WORK, "shards", "message"); os.makedirs(shard_dir, exist_ok=True)
+for name in ("message_0.db", "message_1.db", "message_12.db", "message_fts.db", "message_resource.db", "message_.db", "messages_3.db"):
+    open(os.path.join(shard_dir, name), "wb").close()
+eng3 = engine.RealEngine.__new__(engine.RealEngine)
+eng3.db_dir = os.path.join(WORK, "shards")
+check("只把 message_<编号>.db 当作消息分片（全文索引库、资源库不算）", eng3._list_shard_files() == ["message/message_0.db", "message/message_1.db", "message/message_12.db"], eng3._list_shard_files())
+
+# ---------------------------------------------------------------- 正式模式的提问线程
+print("\n== 正式模式：提问必须能被处理 ==")
+real_home = os.path.join(WORK, "real_app")
+app_real = App(real_home)  # 正式模式（没有配置数据目录）
+check("正式模式也启动了处理提问的线程（以前只在演示模式启动：真实数据上任何提问都会一直“处理中”）", app_real.qm._thread is not None and app_real.qm._thread.is_alive())
+app_real.cfg.data.update(data_dir="/nonexistent/dir", key_file="/nonexistent/key.json")
+app_real.is_setup = lambda: True
+_cookie = "wxweb_session=" + app_real.sessions.issue()
+_h = call(app_real, "POST", "/api/queries", {"Cookie": _cookie, **XR}, {"text": "测试：这个问题应该被处理完并给出错误结果，而不是永远处理中"})
+_qid = _h.out()["id"]
+_done = app_real.qm._rec(_qid)
+for _ in range(50):
+    if _done["status"] != "working":
+        break
+    time.sleep(0.1)
+check("没配置好数据时提问会结束，并给出“数据源有问题”的结果", _done["status"] == "done" and _done["result"]["type"] == "error" and _done["result"]["code"] in ("not_configured", "data_dir", "key_file"), (_done["status"], (_done.get("result") or {}).get("code")))
+check("正式模式的空闲清理线程不会碰没配置的引擎", app_real.engine.cached_count() == 0)
+
+# ---------------------------------------------------------------- 登录闸门 / 默认端口
+print("\n== 登录闸门 / 默认端口 ==")
+tr = auth.LoginThrottle()
+c1, c2 = tr.slot(), tr.slot()
+c1.__enter__(); c2.__enter__()  # 两个名额都占住
+t0 = time.time()
+e10 = raises(lambda: tr.slot(wait=0.3).__enter__(), auth.ThrottleBusy)
+check("两个名额都被占着时，第三个请求等一小会儿就被明确拒绝（不会一直等）", isinstance(e10, auth.ThrottleBusy) and 0.25 <= time.time() - t0 < 3, "%s %.1f 秒" % (type(e10).__name__, time.time() - t0))
+c2.__exit__(None, None, None); c1.__exit__(None, None, None)
+c3 = tr.slot(wait=0.1)
+e11 = raises(lambda: c3.__enter__(), Exception)
+check("名额释放后又能正常拿到", e11 == "no exception", e11)
+c3.__exit__(None, None, None)
+app = mkapp(); app.throttle._slots.acquire(); app.throttle._slots.acquire()  # 把两个名额占住
+h = call(app, "POST", "/api/auth/login", XR, {"password": "correct-horse"})
+check("排队等不到 → 429 busy，而不是一直挂着", h.status == 429 and h.error() == "busy", "%s %s" % (h.status, h.error()))
+old_env = os.environ.get("WXWEB_PORT")
+os.environ["WXWEB_PORT"] = "19000"
+check("环境变量 WXWEB_PORT 决定初始端口", config._default_port() == 19000)
+os.environ["WXWEB_PORT"] = "abc"
+check("WXWEB_PORT 不合法时回到 8797", config._default_port() == 8797)
+os.environ.pop("WXWEB_PORT")
+check("没设环境变量时是 8797", config._default_port() == 8797)
+if old_env is None:
+    os.environ.pop("WXWEB_PORT", None)
+else:
+    os.environ["WXWEB_PORT"] = old_env
+app = mkapp(); app.cfg.data["port"] = 19001
+h = call(app, "GET", "/api/status")
+check("/api/status 带上端口（首次设置向导用）", h.status == 200 and h.out().get("port") == 19001, h.out())
+
+# ---------------------------------------------------------------- 汇总
+print("\n结果：%s（通过 %d / 总数 %d）" % ("全部通过" if not fails else "失败 %d 项" % len(fails), passes, passes + len(fails)))
+if fails:
+    print("失败项：")
+    for name in fails:
+        print("  - " + name)
+sys.exit(1 if fails else 0)

@@ -1,0 +1,9 @@
+data/*
+!data/.gitkeep
+__pycache__/
+*.pyc
+.DS_Store
+_shots/
+*.log
+.venv/
+.openclaw/
