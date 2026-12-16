@@ -39,7 +39,7 @@ PY
 show_status() {
   PID=$(launchctl print "$DOMAIN/$LABEL" 2>/dev/null | awk '/pid = /{print $3; exit}')
   if [ -n "${PID:-}" ]; then
-    say "服务正在运行（进程 $PID）。"
+    say "服务正在运行（进程 ${PID}）。"
     P=$(running_port)
     ST=$(curl -s -m 3 "http://127.0.0.1:$P/api/status" 2>/dev/null)
     if printf '%s' "$ST" | grep -qE '"setup": *true'; then
@@ -82,7 +82,7 @@ case "${1:-}" in
     ;;
 esac
 
-[ -x "$PYTHON" ] || die "找不到 Python：$PYTHON（可以用 PYTHON=/路径/python3 指定，需要 3.9 或更新版本）"
+[ -x "$PYTHON" ] || die "找不到 Python：${PYTHON}（可以用 PYTHON=/路径/python3 指定，需要 3.9 或更新版本）"
 "$PYTHON" - <<'PY' || die "需要 Python 3.9 或更新版本"
 import sys
 sys.exit(0 if sys.version_info >= (3, 9) else 1)
