@@ -277,20 +277,42 @@ function bindPassword() {
 }
 
 /* ------------------------------------------------------------ AI agent */
+/* 本机的 agent 有两种：OpenClaw（mode=openclaw）和 Hermes（mode=hermes）。下拉框的选项值写成 "方式:名字"，连接时拆开。 */
+function agentGroups() {
+  const a = d.agent || {}, oc = a.openclaw || {}, hm = a.hermes || {}, groups = [];
+  if (oc.ok && (oc.agents || []).length) groups.push(['openclaw', 'OpenClaw', oc.agents]);
+  if (hm.ok && (hm.agents || []).length) groups.push(['hermes', 'Hermes', hm.agents]);
+  return groups;
+}
+function agentChoice() {
+  const a = d.agent || {}, groups = agentGroups(), flat = [];
+  for (const g of groups) for (const x of g[2]) flat.push(g[0] + ':' + x);
+  const saved = a.agent_id ? (a.mode + ':' + a.agent_id) : '';
+  if (saved && flat.includes(saved)) return saved;
+  for (const g of groups) {  // 没存过，或存的那个已经不在了：用检测结果里的默认项
+    const det = g[0] === 'hermes' ? (a.hermes || {}) : (a.openclaw || {});
+    if (det.agent_id && g[2].includes(det.agent_id)) return g[0] + ':' + det.agent_id;
+  }
+  return flat[0] || '';
+}
 function agentStateHtml() {
-  const a = d.agent || {}, oc = a.openclaw || {}, mode = a.mode || 'off';
+  const a = d.agent || {}, oc = a.openclaw || {}, hm = a.hermes || {}, mode = a.mode || 'off';
   let title, desc;
   if (mode === 'openclaw') { title = '已接入 · ' + (a.agent_id || ''); desc = 'OpenClaw · 思考强度 ' + (THINK[a.thinking] || a.thinking || '低') + ' · 最长等待 ' + (a.timeout || 600) + ' 秒'; }
+  else if (mode === 'hermes') { title = '已接入 · Hermes / ' + (a.agent_id || ''); desc = 'Hermes · 推理强度 ' + (THINK[a.thinking] || a.thinking || '低') + ' · 最长等待 ' + (a.timeout || 600) + ' 秒'; }
   else if (mode === 'poll') { title = '已接入 · 通用轮询协议'; desc = 'agent 通过轮询接口领取问题、提交结论。'; }
-  else if (oc.ok) { title = '还没接入'; desc = '检测到 OpenClaw，可用的 agent：' + (oc.agents || []).join('、'); }
-  else { title = '还没接入'; desc = (oc && oc.message) || '没有检测到 OpenClaw 命令，可以改用通用轮询协议。'; }
+  else {
+    const parts = agentGroups().map(g => g[1] + '：' + g[2].join('、'));
+    title = '还没接入';
+    desc = parts.length ? '检测到 ' + parts.join('；') : '没有检测到可用的 OpenClaw 或 Hermes，可以改用通用轮询协议。';
+  }
   return `<div class="agent-big${mode !== 'off' ? ' on' : ''}"><span class="a-ic">${ic('bot')}</span><div><div class="a-t">${esc(title)}</div><div class="a-d">${esc(desc)}</div></div></div>`;
 }
 
 function agentFootHtml() {
-  const a = d.agent || {}, oc = a.openclaw || {}, mode = a.mode || 'off';
-  const hasAgents = !!(oc.ok && (oc.agents || []).length);
-  return (hasAgents ? `<button class="btn big${mode === 'openclaw' ? '' : ' pri'}" id="ag-connect">${ic('bot')}${mode === 'openclaw' ? '重新连接' : '让 agent 接入'}</button>` : '') +
+  const a = d.agent || {}, mode = a.mode || 'off';
+  const hasAgents = agentGroups().length > 0;
+  return (hasAgents ? `<button class="btn big${mode === 'openclaw' || mode === 'hermes' ? '' : ' pri'}" id="ag-connect">${ic('bot')}${mode === 'openclaw' || mode === 'hermes' ? '重新连接' : '让 agent 接入'}</button>` : '') +
     (mode !== 'poll' ? `<button class="btn big" id="ag-poll">${ic('link')}用通用协议接入</button>` : '') +
     (mode !== 'off' ? `<button class="btn big danger" id="ag-off">${ic('x')}断开</button>` : '');
 }
@@ -304,23 +326,23 @@ function pollInfo() {
 }
 
 function agentSection() {
-  const a = d.agent || {}, oc = a.openclaw || {}, mode = a.mode || 'off';
-  const agents = (oc.agents || []);
-  const chosen = a.agent_id && agents.includes(a.agent_id) ? a.agent_id : (oc.agent_id || agents[0] || '');
-  const form = oc.ok && agents.length ? `
+  const a = d.agent || {}, mode = a.mode || 'off';
+  const groups = agentGroups(), chosen = agentChoice();
+  const options = groups.map(g => `<optgroup label="${esc(g[1])}">${g[2].map(x => `<option value="${g[0]}:${esc(x)}"${g[0] + ':' + x === chosen ? ' selected' : ''}>${esc(x)}</option>`).join('')}</optgroup>`).join('');
+  const form = groups.length ? `
     <div class="ag-form">
-      <div class="field"><label>用哪个 agent</label><select class="in" id="ag-id">${agents.map(x => `<option value="${esc(x)}"${x === chosen ? ' selected' : ''}>${esc(x)}</option>`).join('')}</select></div>
+      <div class="field"><label>用哪个 agent</label><select class="in" id="ag-id">${options}</select></div>
       <div class="field"><label>思考强度</label><select class="in" id="ag-think">${Object.keys(THINK).map(x => `<option value="${x}"${x === (a.thinking || 'low') ? ' selected' : ''}>${THINK[x]}</option>`).join('')}</select></div>
       <div class="field"><label>最长等待<small>秒</small></label><input class="in" id="ag-timeout" type="number" min="30" max="3600" step="30" value="${Number(a.timeout) || 600}"></div>
     </div>
-    <small class="hint">建议为它单独准备一个 agent，只开放这里的查询工具，不开执行命令和发消息的权限。</small>` : '';
+    <small class="hint">只开放这里的查询工具，不开执行命令和发消息的权限：OpenClaw 建议为它单独准备一个 agent；Hermes 建议单独建一个 profile，这样提问产生的会话也不会混进日常用的那个里。</small>` : '';
   const remote = typeof a.remote === 'boolean' ? `
-    <label class="radio${a.remote ? ' on' : ''}" style="margin-top:12px"><input type="checkbox" id="ag-remote"${a.remote ? ' checked' : ''}><span style="min-width:0"><b>允许其他设备上的 agent 调用</b><small>本机的 OpenClaw 不需要打开。打开后，持有令牌的设备都能读取聊天记录。</small></span></label>` : '';
+    <label class="radio${a.remote ? ' on' : ''}" style="margin-top:12px"><input type="checkbox" id="ag-remote"${a.remote ? ' checked' : ''}><span style="min-width:0"><b>允许其他设备上的 agent 调用</b><small>本机的 OpenClaw / Hermes 不需要打开。打开后，持有令牌的设备都能读取聊天记录。</small></span></label>` : '';
   return `<div class="sec" id="sec-agent"><h3>${ic('bot')}AI agent</h3>
     <div class="sec-b">
       ${agentStateHtml()}
       <p class="sec-p" style="margin-top:12px">不接 agent 时，只能回答几种固定问法（最早聊天、某天的记录、关键词、文件）。接入后可以自由提问，比如总结、归纳、跨联系人查找。</p>
-      <div class="note-box warn">${ic('info')} 接入后，agent 读到的聊天内容会交给你的模型服务商（取决于你的 OpenClaw 配置）。不想让聊天内容离开这台电脑，就不要接入。</div>
+      <div class="note-box warn">${ic('info')} 接入后，agent 读到的聊天内容会交给你的模型服务商（取决于你的 agent 配置）。不想让聊天内容离开这台电脑，就不要接入。</div>
       ${form}${remote}
       <div id="ag-msg"></div>
       <div id="ag-pollinfo"${mode === 'poll' ? '' : ' hidden'}>${pollInfo()}</div>
@@ -363,17 +385,18 @@ async function onAgentClick(t, msg) {
     t.innerHTML = '<span class="spin sm"></span>正在连接…';
     msg('', '');
     try {
+      const v = $('#ag-id').value, i = v.indexOf(':'), kind = v.slice(0, i), who = v.slice(i + 1);  // "方式:名字"
       const r = await api.post('/api/settings/agent/connect', {
-        mode: 'openclaw', agent_id: $('#ag-id').value, thinking: $('#ag-think').value,
+        mode: kind, agent_id: who, thinking: $('#ag-think').value,
         timeout: Math.max(30, Math.min(3600, Number($('#ag-timeout').value) || 600)),
       });
       if (r.ok) {
-        msg('ok', '已接入 ' + r.agent_id + (r.reply ? '，它回应：“' + r.reply + '”' : '') + '。现在可以回到问答页自由提问了。');
+        msg('ok', '已接入 ' + (kind === 'hermes' ? 'Hermes / ' : '') + r.agent_id + (r.reply ? '，它回应：“' + r.reply + '”' : '') + '。现在可以回到问答页自由提问了。');
         toast('agent 已接入');
       } else {
         msg('err', '接入设置已保存，但没能确认 agent 可用：' + (r.error || '没有收到回应') + (r.hint ? '。' + r.hint : ''));
       }
-      if (hooks.onAgentChange) hooks.onAgentChange('openclaw');
+      if (hooks.onAgentChange) hooks.onAgentChange(kind);
       await refreshAgent();
     } catch (e) { msg('err', e.message); } finally { t.disabled = false; t.innerHTML = ic('bot') + '让 agent 接入'; }
     return;

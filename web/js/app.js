@@ -152,7 +152,7 @@ async function loadHistory() {
 
 function histMeta(r) {
   if (r.status === 'working') return '处理中…';
-  const by = r.by === 'openclaw' || r.by === 'poll' ? 'agent · ' : '';
+  const by = r.by === 'openclaw' || r.by === 'hermes' || r.by === 'poll' ? 'agent · ' : '';
   if (r.type === 'choice') return st.childOf.has(r.id) ? '已选择' : by + '等你选择';
   if (r.type === 'error' || r.type === 'need_agent') return by + (r.type === 'error' ? '没成功' : '需要 agent');
   const s = String(r.summary || '').replace(/\s+/g, ' ').trim();

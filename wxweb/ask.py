@@ -291,15 +291,15 @@ def _help_result():
     }
 
 
-def answer(app, text, context=None):
-    """返回结果字典；识别不了返回 None。"""
+def answer(app, text, context=None, now=None):
+    """返回结果字典；识别不了返回 None。now 只给测试用：固定“现在”，相对时间（上周五、上个月）才有确定答案。"""
     text = (text or "").strip()
     if not text:
         return None
     if re.fullmatch(r"帮助|help|你能做什么|怎么用|？|\?", text, re.I):
         return _help_result()
     q = app.queries
-    now = datetime.datetime.now()
+    now = now or datetime.datetime.now()
     t = parse_time(text, now)
     contact, options = find_contacts(q, text)
     chosen = (context or {}).get("username") if isinstance(context, dict) else None

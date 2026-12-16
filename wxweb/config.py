@@ -27,7 +27,7 @@ DEFAULTS = {
     "port": DEFAULT_PORT,
     "password_hash": "",
     "agent_token": "",  # agent 调用工具接口、提交答案时用的令牌
-    "agent": {"mode": "off", "remote": False},  # off | openclaw | poll；remote：是否允许非本机的 agent 调用
+    "agent": {"mode": "off", "remote": False},  # off | openclaw | hermes | poll；remote：是否允许非本机的 agent 调用
     "allowed_hosts": [],  # Host 头里额外允许的主机名（如 Tailscale 的 MagicDNS 名）；IP 和 localhost 总是允许
     "cache_idle_minutes": 30,  # 解密副本闲置多久后自动清除
     "my_username": "",  # 自己的微信内部 id，留空则按账号目录名推断
@@ -35,7 +35,7 @@ DEFAULTS = {
     "updated_at": 0,
 }
 
-AGENT_MODES = ("off", "openclaw", "poll")
+AGENT_MODES = ("off", "openclaw", "hermes", "poll")
 MAX_ALLOWED_HOSTS = 20  # allowed_hosts 最多几项
 MAX_HOST_LEN = 253  # 每个主机名最长多少字符
 _HOST_RE = re.compile(r"^[A-Za-z0-9.-]+$")

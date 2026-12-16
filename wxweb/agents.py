@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
-"""AI agent 接入。两种方式：
+"""AI agent 接入。三种方式：
 
-- openclaw：本机装了 OpenClaw 时，服务用 `openclaw agent` 命令为每个问题跑一轮任务（全自动，推荐）。
+- openclaw：本机装了 OpenClaw 时，服务用 `openclaw agent` 命令为每个问题跑一轮任务（全自动）。
+- hermes：本机装了 Hermes 时，服务用 `hermes chat --query-file … --oneshot` 为每个问题跑一轮（2026-12-16 加；
+  这套微信聊天记录工具由 Hermes 接手维护）。只开 terminal 工具让它用 curl 调下面的接口，不带记忆、技能、AGENTS.md。
 - poll：通用协议。任何能发 HTTP 请求的 agent 都可以长轮询领问题、调用工具、提交答案。
 
 agent 只负责“理解问题 → 调工具 → 给出结构化结论”；聊天原文由本服务在本机查出来，通过工具接口返回给 agent。
@@ -31,7 +33,9 @@ EXTRA_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "~/.local/bin", "~/.opencla
 
 _TOOLS_DOC = """## 可用的工具接口
 服务地址：{base}
-调用方式：全部是 GET 请求，带请求头 `Authorization: Bearer {token}`，返回 JSON。
+调用方式：全部是 GET 请求，带请求头 `Authorization: Bearer {token}`，返回 JSON。参数值里有中文、空格时必须做 URL 编码
+（curl 写成 -G --data-urlencode "q=张三"；把中文直接写进 URL 会被服务拒绝，回 400）。
+示例：curl -s -G -H "Authorization: Bearer {token}" --data-urlencode "q=张三" "{base}/api/agent/tools/conversations"
  1. /api/agent/tools/conversations?q=关键词          会话列表（按最近聊天排序；q 按备注/昵称/微信号过滤，可省略）
  2. /api/agent/tools/contacts?q=关键词               按备注/昵称/微信号找联系人；重名会返回多条
  3. /api/agent/tools/conversation?username=xxx       某个会话的概况：消息总数、起止时间、按年分布
@@ -44,7 +48,6 @@ _TOOLS_DOC = """## 可用的工具接口
  5. /api/agent/tools/search?username=xxx&q=关键词     在某个会话里搜关键词
  6. /api/agent/tools/search_all?q=关键词             跨所有会话搜关键词
  7. /api/agent/tools/files?username=xxx&kinds=file    某个会话里的文件等附件（kinds 可以是 file / image / video / voice / link；省略 username 查全部）
-示例：curl -s -H "Authorization: Bearer {token}" "{base}/api/agent/tools/conversations?q=张三"
 """
 
 _RESULT_DOC = """## 输出格式
@@ -121,6 +124,14 @@ def extract_json(text):
         return json.loads(text[start: end + 1])
     except ValueError:
         return None
+
+
+def new_prompt_file(home):
+    """提示词里有用户的问题、最近的问答和一个 15 分钟内有效的一次性令牌（L-10）。
+    有运行目录时放在它的私有子目录里（服务启动时会清掉上次残留），没有时才退回系统临时目录。"""
+    if not home:
+        return tempfile.mkstemp(prefix="wxchat-web-prompt-", suffix=".txt")
+    return tempfile.mkstemp(prefix="prompt-", suffix=".txt", dir=ensure_dir_private(os.path.join(home, "prompt")))
 
 
 class OpenClawBridge:
@@ -231,11 +242,138 @@ class OpenClawBridge:
         return self.run("不要调用任何工具，只回复一个词：PONG", timeout=150, agent_id=agent_id)
 
     def _new_prompt_file(self):
-        """提示词里有用户的问题、最近的问答和一个 15 分钟内有效的一次性令牌（L-10）。
-        有运行目录时放在它的私有子目录里（服务启动时会清掉上次残留），没有时才退回系统临时目录。"""
-        if not self.home:
-            return tempfile.mkstemp(prefix="wxchat-web-prompt-", suffix=".txt")
-        return tempfile.mkstemp(prefix="prompt-", suffix=".txt", dir=ensure_dir_private(os.path.join(self.home, "prompt")))
+        return new_prompt_file(self.home)
+
+
+HERMES_EXTRA_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "~/.local/bin", "~/.hermes/hermes-agent/.hermes/bin")
+HERMES_REASONING = {"off": "none", "minimal": "minimal", "low": "low", "medium": "medium", "high": "high"}
+
+
+def find_hermes_cli():
+    """找到 Hermes 的命令行程序。HERMES_BIN 设了就只认它（测试用它指到桩上，不会落到这台机器上真的 hermes）。"""
+    env = os.environ.get("HERMES_BIN")
+    if env:
+        p = os.path.expanduser(env)
+        return p if os.path.isfile(p) and os.access(p, os.X_OK) else None
+    cands = [os.path.expanduser("~/.hermes/hermes-agent/.hermes/bin/hermes")]
+    which = shutil.which("hermes")
+    if which:
+        cands.append(which)
+    for c in cands:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def parse_profile_list(text):
+    """解析 `hermes profile list` 的表格输出：表头两行之后，每行第一列是 profile 名（当前 profile 前面有 ◆）。"""
+    names = []
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s or s.startswith("─") or s.lower().startswith("profile "):
+            continue
+        name = s.split()[0].lstrip("◆*●○►▶ ")
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+class HermesBridge:
+    """让本机的 Hermes agent 回答问题：每个问题跑一次 `hermes chat --query-file … --oneshot`。
+    和 OpenClawBridge 接口一致（detect / run / ping），设置页里两种 agent 并列，选哪个由 mode 决定。
+    profile（-p）就是设置里的 agent_id：建议给它单独建一个 profile，提问产生的会话不会混进日常用的那个里。"""
+
+    DETECT_MAX_AGE = 60
+
+    def __init__(self, settings=None, home=None):
+        self.settings = settings or {}
+        self.home = home
+        self._detect_lock = threading.Lock()
+        self._detected = None
+
+    def _cli(self):
+        cli = find_hermes_cli()
+        if not cli:
+            raise RuntimeError("no_cli")
+        return cli
+
+    @staticmethod
+    def _env():
+        env = dict(os.environ)
+        extra = [os.path.expanduser(p) for p in HERMES_EXTRA_PATH]
+        path = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+        env["PATH"] = os.pathsep.join(extra + [p for p in path if p not in extra])
+        return env
+
+    def detect(self, max_age=0):
+        with self._detect_lock:
+            hit = self._detected
+            if max_age and hit and _now() - hit[0] < max_age:
+                return dict(hit[1])
+            out = self._detect()
+            self._detected = (_now(), out)
+            return dict(out)
+
+    def _detect(self):
+        cli = find_hermes_cli()
+        if not cli:
+            return {"ok": False, "error": "no_cli", "message": "没有找到 hermes 命令。请先安装 Hermes，或用环境变量 HERMES_BIN 指定它的路径。"}
+        try:
+            r = subprocess.run([cli, "profile", "list"], capture_output=True, text=True, timeout=40, env=self._env())
+        except (OSError, subprocess.SubprocessError) as e:
+            return {"ok": False, "error": "cli_failed", "message": "运行 hermes 命令失败：%s" % e}
+        if r.returncode != 0:
+            return {"ok": False, "error": "cli_failed", "message": "hermes 命令返回了错误：%s" % (r.stderr or r.stdout or "").strip()[:300]}
+        ids = parse_profile_list(r.stdout)
+        if not ids:
+            return {"ok": False, "error": "cli_failed", "message": "没能从 hermes profile list 的输出里读出 profile。"}
+        chosen = self.settings.get("agent_id") or ""
+        if chosen not in ids:
+            chosen = "default" if "default" in ids else ids[0]
+        return {"ok": True, "cli": cli, "agents": ids, "agent_id": chosen}
+
+    def run(self, prompt, timeout=600, agent_id=None):
+        """跑一轮 agent 任务。返回 {ok, text, error, hint}。"""
+        try:
+            cli = self._cli()
+        except RuntimeError:
+            return {"ok": False, "error": "没有找到 hermes 命令。", "hint": "请先安装 Hermes，或用环境变量 HERMES_BIN 指定它的路径。"}
+        profile = agent_id or self.settings.get("agent_id") or ""
+        if not profile:
+            return {"ok": False, "error": "还没有选择用哪个 profile。", "hint": "回到设置里重新点一次“接入”。"}
+        timeout = max(30, min(int(timeout or 600), 3600))
+        fd, path = new_prompt_file(self.home)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(prompt)
+            cmd = [
+                cli, "-p", profile, "chat", "--query-file", path, "--oneshot", "-Q", "--format", "text",
+                "--ignore-rules",              # 不带记忆、技能、AGENTS.md：只回答聊天记录这一个问题
+                "--toolsets", "terminal",      # 只开终端：它用 curl 调下面的查询接口
+                "--max-turns", "30", "--run-budget", str(timeout), "--yolo",
+            ]
+            level = HERMES_REASONING.get(self.settings.get("thinking") or "")
+            if level:
+                cmd += ["--reasoning", level]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 90, env=self._env())
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": "等待 agent 超时。", "hint": "可以稍后重试，或在设置里把“最长等待时间”调大。"}
+        except (OSError, subprocess.SubprocessError) as e:
+            return {"ok": False, "error": "运行 hermes 命令失败：%s" % e}
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        text = (r.stdout or "").strip()
+        if r.returncode == 0 and text:
+            return {"ok": True, "text": text}
+        message = (r.stderr or text or "").strip()[-400:] or "agent 没有返回结果"
+        hint = "请确认 Hermes 已经配置好模型（运行 hermes setup）。" if "api key" in message.lower() or "provider" in message.lower() else ""
+        return {"ok": False, "error": message, "hint": hint}
+
+    def ping(self, agent_id=None):
+        return self.run("不要调用任何工具，只回复一个词：PONG", timeout=150, agent_id=agent_id)
 
 
 class PollHub:

@@ -23,7 +23,7 @@
 | 浏览 | 会话列表、群聊发言分色显示、往前翻记录、按类型筛选、会话内搜索、跳到某一天 |
 | 提问 | 不接 agent 时能答几种固定问法：最早一次聊天、某天或某段时间的记录、包含关键词的消息、发过的文件。联系人重名时会让你选 |
 | 加载后续的消息 | 查完某一天的记录，可以接着往前、往后翻，不受原来那个时间范围限制 |
-| AI agent | 在设置里点一下“让 agent 接入”，就能自由提问（总结、归纳、跨联系人查找） |
+| AI agent | 在设置里点一下“让 agent 接入”，就能自由提问（总结、归纳、跨联系人查找）。本机装了 OpenClaw 或 Hermes 都能自动识别 |
 | 远程查看 | 配合 [Tailscale](https://tailscale.com)，在手机或别的电脑上打开 |
 
 ## 快速开始
@@ -111,7 +111,8 @@ python3 server.py --demo
 
 设置 →“AI agent”，有两种方式：
 
-- **让 agent 接入**（推荐）：本机装了 [OpenClaw](https://openclaw.ai) 的话，会自动识别可用的 agent，选一个点按钮即可。提问时，服务把问题交给这个 agent，agent 通过本机接口查聊天记录并给出结论，聊天原文由服务在本机查出后显示在网页上。
+- **让 agent 接入**（推荐）：本机装了 [OpenClaw](https://openclaw.ai) 或 [Hermes](https://hermes-agent.nousresearch.com) 的话，会自动识别，下拉框里列出可用的 agent（OpenClaw 的 agent、Hermes 的 profile），选一个点按钮即可。提问时，服务把问题交给这个 agent，agent 通过本机接口查聊天记录并给出结论，聊天原文由服务在本机查出后显示在网页上。
+  - 用 Hermes 时建议单独建一个 profile（例如 `hermes profile create wxchat --clone`），提问产生的会话不会混进日常用的那个里；每次提问只开 terminal 工具（它用 curl 调查询接口），不带记忆、技能和 AGENTS.md。
 - **用通用协议接入**：适合任意 agent。页面会给出轮询地址、令牌和协议说明；agent 领问题、调用查询接口、提交结论。协议细节见 [接口说明](docs/API.md#给-agent-用的接口)，也可以在浏览器里打开 `/api/agent/protocol` 查看全文。
 
 **需要知道的两件事**

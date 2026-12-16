@@ -192,7 +192,7 @@
 | `need_agent` | 不接 agent 答不了 | `title`、`detail`、`acts` |
 | `error` | 出错 | `title`、`detail`、`code` |
 
-`thread` 描述这个结果对应哪段聊天记录：`{username, around_ts, from_ts, until_ts, types, q, limit}`。`by` 是 `builtin`（内置问答）、`openclaw` 或 `poll`（agent）。
+`thread` 描述这个结果对应哪段聊天记录：`{username, around_ts, from_ts, until_ts, types, q, limit}`。`by` 是 `builtin`（内置问答）、`openclaw`、`hermes` 或 `poll`（agent）。
 
 #### `GET /api/queries/{id}/messages?cursor=&direction=&limit=`
 
@@ -256,22 +256,24 @@
 {"mode": "off", "session_key": "wxchat-web", "protocol": "（给 agent 看的协议说明全文）",
  "agent_id": "", "thinking": "low", "timeout": 600, "remote": false,
  "poll": {"url": "http://127.0.0.1:8797/api/agent/next", "token": "长期令牌"},
- "openclaw": {"ok": true, "cli": "/…/openclaw", "agents": ["a", "b"], "agent_id": "a"}}
+ "openclaw": {"ok": true, "cli": "/…/openclaw", "agents": ["a", "b"], "agent_id": "a"},
+ "hermes": {"ok": true, "cli": "/…/hermes", "agents": ["default", "wxchat"], "agent_id": "default"}}
 ```
 
-没找到 OpenClaw 时 `openclaw` 是 `{"ok": false, "error": "no_cli", "message": "…"}`。检测结果缓存 60 秒。
+没找到 OpenClaw 时 `openclaw` 是 `{"ok": false, "error": "no_cli", "message": "…"}`；没找到 Hermes 时 `hermes` 同理。`hermes.agents` 是 `hermes profile list` 里的 profile 名。两边的检测结果都缓存 60 秒。
 
 #### `POST /api/settings/agent/connect`
 
 `mode`：
 
-- `"openclaw"`：自动接入。可选 `agent_id`（必须在可用列表里）、`thinking`（`off` / `minimal` / `low` / `medium` / `high`）、`timeout`（30–3600 秒）。接入时会让 agent 回一句话确认连通，响应：
+- `"openclaw"`：自动接入 OpenClaw 的 agent。可选 `agent_id`（必须在可用列表里）、`thinking`（`off` / `minimal` / `low` / `medium` / `high`）、`timeout`（30–3600 秒）。接入时会让 agent 回一句话确认连通，响应：
 
   ```json
   {"ok": true, "mode": "openclaw", "agent_id": "…", "agents": ["…"], "reply": "agent 的回应", "error": "", "hint": ""}
   ```
 
   `ok` 为 `false` 表示设置已保存，但没能确认 agent 可用，原因在 `error` 和 `hint`。
+- `"hermes"`：自动接入 Hermes，`agent_id` 是 profile 名（必须在 `hermes profile list` 读出来的列表里；不传就沿用设置里存着的，再没有就用 `default` 或列表第一个）。`thinking` 映射成 `--reasoning`，`timeout` 同上。每次提问跑一次 `hermes -p <profile> chat --query-file <提示词文件> --oneshot -Q --format text --ignore-rules --toolsets terminal --max-turns 30 --run-budget <timeout> --yolo`，响应结构和 `"openclaw"` 一样，`mode` 为 `"hermes"`。
 - `"poll"`：切换为通用轮询协议。响应 `{"ok": true, "mode": "poll"}`。
 
 #### `POST /api/settings/agent/disconnect`

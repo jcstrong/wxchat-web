@@ -35,6 +35,7 @@ from wxweb.util import table_name  # noqa: E402
 
 WORK = tempfile.mkdtemp(prefix="wxweb_sec_regression_", dir="/tmp")
 atexit.register(shutil.rmtree, WORK, True)
+os.environ["HERMES_BIN"] = os.path.join(WORK, "no-hermes")  # 测试不碰这台机器上真的 hermes：HERMES_BIN 设了就只认它，找不到就当没装
 
 fails, passes = [], 0
 
@@ -92,7 +93,8 @@ check("范围内向前翻完 has_more=False", not r["older"]["has_more"])
 app_ns = types.SimpleNamespace(queries=q)
 a = ask.answer(app_ns, "我和张三最早一次聊天是什么时候"); check("最早聊天", a["main"].endswith("2024-03-18 21:07"), a["main"])  # noqa: E702
 a = ask.answer(app_ns, "查 2026-09-10 和张三的聊天记录"); check("某天记录", a["count"] == 10 and all(m["date"] == "2026-09-10" for m in a["messages"]), "%d 条" % a["count"])  # noqa: E702
-a = ask.answer(app_ns, "上周五产品讨论组聊了什么"); check("群聊某天记录", a["count"] == 8 and a["contact"]["is_group"], "%d 条" % a["count"])  # noqa: E702
+a = ask.answer(app_ns, "上周五产品讨论组聊了什么", now=datetime.datetime(2026, 12, 7, 12, 0)); check("群聊某天记录", a["count"] == 8 and a["contact"]["is_group"], "%d 条" % a["count"])  # noqa: E702  # “上周五”= 2026-12-04，固定 now 才不随日历失效
+a = ask.answer(app_ns, "查 2026-12-04 产品讨论组的聊天记录", now=datetime.datetime(2026, 12, 7, 12, 0)); check("群聊某天记录（写明日期）", a["count"] == 8 and a["contact"]["is_group"], "%d 条" % a["count"])  # noqa: E702
 a = ask.answer(app_ns, "张三提到预算的消息"); check("关键词", a["count"] == 34, "%d 条" % a["count"])  # noqa: E702
 a = ask.answer(app_ns, "上个月和张三聊了什么"); check("上个月记录", a["count"] == 12 and all(m["date"].startswith("2026-11") for m in a["messages"]), "%d 条" % a["count"])  # noqa: E702
 a = ask.answer(app_ns, "小李上周发我的文件"); check("重名选择", a["type"] == "choice" and len(a["options"]) == 3)  # noqa: E702
@@ -193,6 +195,7 @@ def mkapp(**over):
     a.reset_bridge = a.schedule_restart = lambda: None
     a.apply_settings = lambda *args, **kw: (False, None)  # 真实的 apply_settings 在下面单独测
     a.bridge = types.SimpleNamespace(DETECT_MAX_AGE=60, detect=lambda max_age=0: {"ok": False, "error": "no_cli", "message": "桩：没有检测"})
+    a.bridge_for = lambda mode: a.bridge  # 真实的 App 按方式返回 OpenClaw / Hermes 的 bridge；桩只有这一个
     a.engine = types.SimpleNamespace(shutdowns=0, shutdown=lambda: setattr(a.engine, "shutdowns", a.engine.shutdowns + 1))
     for k, v in over.items():
         setattr(a, k, v)
@@ -823,6 +826,93 @@ try:
     check("设置里存着已经不存在的 agent_id、请求又没指定：不会沿用旧值，改用列表里的第一个", h.status == 200 and app.cfg.data["agent"]["agent_id"] == "stub-agent" and app.cfg.data["agent"]["timeout"] == 30, "%s %s" % (h.status, h.error()))
 finally:
     os.environ.pop("OPENCLAW_BIN", None); os.environ.pop("WXWEB_TEST_CLI_MARKER", None)
+
+# ---------------------------------------------------------------- HermesBridge（2026-12-16：这套工具改由 Hermes 接手）
+print("\n== HermesBridge ==")
+hstub = os.path.join(bin_dir, "hermes")
+hmarker = os.path.join(WORK, "hermes-calls.log")
+with open(hstub, "w", encoding="utf-8") as fh:
+    fh.write("#!/usr/bin/env python3\n"
+             "import os, sys\n"
+             "a = sys.argv[1:]\n"
+             "with open(os.environ['WXWEB_TEST_CLI_MARKER'], 'a', encoding='utf-8') as f:\n"
+             "    f.write(' '.join(a[:24]) + '\\n')\n"
+             "    if '--query-file' in a:\n"
+             "        prompt = open(a[a.index('--query-file') + 1], encoding='utf-8').read()\n"
+             "        f.write('PROMPT:' + prompt[:30].replace('\\n', ' ') + ' …含工具说明=' + str('/api/agent/tools/conversations' in prompt) + '\\n')\n"
+             "if a[:2] == ['profile', 'list']:\n"
+             "    print(' Profile          Model                        Gateway      Alias        Distribution')\n"
+             "    print(' ─────────────    ───────────────────────────    ───────────    ───────────    ────────────────────')\n"
+             "    print(' ◆default         zai/glm-5.4                  running      —            —')\n"
+             "    print('  wxchat           zai/glm-5.4                  —            wxchat       —')\n"
+             "elif 'chat' in a:\n"
+             "    print('PONG' if 'PONG' in prompt else '{\"type\": \"answer\", \"main\": \"桩的回答\", \"sub\": \"\", \"facts\": [[\"来源\", \"hermes 桩\"]]}')\n"
+             "else:\n"
+             "    sys.exit(2)\n")
+os.chmod(hstub, 0o755)
+os.environ.update(HERMES_BIN=hstub, WXWEB_TEST_CLI_MARKER=hmarker)
+try:
+    hcalls = lambda: open(hmarker, encoding="utf-8").read() if os.path.exists(hmarker) else ""  # noqa: E731
+    check("find_hermes_cli 认 HERMES_BIN", agents.find_hermes_cli() == hstub)
+    check("parse_profile_list：跳过表头、去掉 ◆", agents.parse_profile_list(" Profile  Model\n ────\n ◆default  x  running\n  wxchat  y  —\n") == ["default", "wxchat"])
+    br = agents.HermesBridge({}, WORK)
+    d1 = br.detect(max_age=60)
+    check("detect：读到 profile 列表，默认 default", d1["ok"] and d1["agents"] == ["default", "wxchat"] and d1["agent_id"] == "default", d1)
+    br.detect(max_age=60)
+    check("检测结果缓存 60 秒：第二次不再起子进程", hcalls().count("profile list") == 1, hcalls())
+    os.environ["HERMES_BIN"] = os.path.join(bin_dir, "missing")
+    check("HERMES_BIN 设了但找不到：当没装，不落到 PATH 上的 hermes", agents.find_hermes_cli() is None and agents.HermesBridge({}, WORK).detect()["error"] == "no_cli")
+    os.environ["HERMES_BIN"] = hstub
+    out = br.run("问题内容", timeout=99999, agent_id="wxchat")
+    hl = hcalls().splitlines()[-3:]
+    check("run()：-p 用 profile 名、提示词走 --query-file、--oneshot", out["ok"] and "桩的回答" in out["text"] and any("-p wxchat chat --query-file" in x and "--oneshot" in x and "--run-budget 3600" in x for x in hl) and any("PROMPT:问题内容" in x for x in hl), hl)
+    check("提示词临时文件用完即删", os.path.isdir(os.path.join(WORK, "prompt")) and os.listdir(os.path.join(WORK, "prompt")) == [])
+    captured = {}
+    real_run = agents.subprocess.run
+    def fake_run(cmd, **kw):
+        captured["cmd"], captured["kw"] = cmd, kw
+        raise OSError("stub")
+    agents.subprocess.run = fake_run
+    try:
+        agents.HermesBridge({"agent_id": "wxchat", "thinking": "high"}, WORK).run("x", timeout=600)
+    finally:
+        agents.subprocess.run = real_run
+    cmd = captured["cmd"]
+    check("命令行：--ignore-rules、只开 terminal、--yolo、推理强度映射、等待上限 + 90 秒", "--ignore-rules" in cmd and cmd[cmd.index("--toolsets") + 1] == "terminal" and "--yolo" in cmd and cmd[cmd.index("--reasoning") + 1] == "high" and "--max-turns" in cmd and captured["kw"]["timeout"] == 690 and "--query-file" in cmd and "-q" not in cmd and cmd[0] == hstub, cmd)
+
+    # handler：agent_id 就是 profile 名，必须在 hermes profile list 读出来的列表里（它会作为 -p 的参数值，L-5）
+    app = mkapp()
+    cookie = login(app)
+    app.bridge = agents.HermesBridge({}, WORK)  # 桩 app 的 reset_bridge 不重建 bridge：先把它换成 HermesBridge（指着桩 hermes）
+    for bad in ["--evil", "-x", "nope", "DEFAULT"]:
+        h = call(app, "POST", "/api/settings/agent/connect", {"Cookie": cookie, **XR}, {"mode": "hermes", "agent_id": bad})
+        check("connect(hermes) agent_id=%r → 400 bad_agent" % bad, h.status == 400 and h.error() == "bad_agent" and app.cfg.data["agent"]["mode"] == "off", "%s %s" % (h.status, h.error()))
+    h = call(app, "POST", "/api/settings/agent/connect", {"Cookie": cookie, **XR}, {"mode": "hermes", "agent_id": "wxchat", "thinking": "high", "timeout": 99999})
+    check("connect(hermes) 合法：200、回 PONG、timeout 封顶 3600", h.status == 200 and h.out()["ok"] is True and h.out()["reply"] == "PONG" and h.out()["mode"] == "hermes" and app.cfg.data["agent"] == {"mode": "hermes", "agent_id": "wxchat", "thinking": "high", "timeout": 3600, "remote": False}, h.out())
+    app.agent_mode = lambda: app.cfg.data["agent"].get("mode") or "off"  # 桩 app 默认永远回 off；这里让它跟着设置走
+    h = call(app, "GET", "/api/settings/agent", {"Cookie": cookie})
+    check("GET settings/agent：带 hermes 检测结果", h.status == 200 and h.out()["hermes"]["agents"] == ["default", "wxchat"] and h.out()["mode"] == "hermes", h.out().get("hermes"))
+    h = call(app, "POST", "/api/settings/agent/connect", {"Cookie": cookie, **XR}, {"mode": "hermes", "timeout": 120})
+    check("connect(hermes) 不传 agent_id：沿用设置里存着的 profile", h.status == 200 and app.cfg.data["agent"]["agent_id"] == "wxchat" and app.cfg.data["agent"]["timeout"] == 120, h.out())
+    check("config 接受 mode=hermes", "hermes" in config.AGENT_MODES)
+
+    # 端到端（进程内、演示数据）：提问 → HermesBridge → 桩 agent 返回 JSON → 结果卡片
+    happ = App(os.path.join(WORK, "hermes_app"), demo=True)
+    happ.cfg.data["agent"].update(mode="hermes", agent_id="wxchat")
+    happ.reset_bridge()
+    check("mode=hermes 时 app.bridge 是 HermesBridge", isinstance(happ.bridge, agents.HermesBridge))
+    hc = "wxweb_session=" + happ.sessions.issue()
+    h = call(happ, "POST", "/api/queries", {"Cookie": hc, **XR}, {"text": "帮我总结一下最近和张三聊的事情"})
+    rec = happ.qm._rec(h.out()["id"])
+    for _ in range(100):
+        if rec["status"] != "working":
+            break
+        time.sleep(0.1)
+    check("提问走 Hermes 这条路：结果来自 agent、带一次性令牌的工具说明在提示词里、by=hermes", rec["status"] == "done" and rec["result"].get("type") == "answer" and rec["result"].get("main") == "桩的回答" and rec.get("by") == "hermes" and "含工具说明=True" in hcalls(), (rec.get("status"), rec.get("by"), rec.get("result")))
+    check("给 agent 的一次性令牌在结果里不回显", "token" not in json.dumps(rec.get("result"), ensure_ascii=False).lower())
+finally:
+    os.environ.pop("HERMES_BIN", None); os.environ.pop("WXWEB_TEST_CLI_MARKER", None)
+    os.environ["HERMES_BIN"] = os.path.join(WORK, "no-hermes")
 check("密钥候选路径：本工具的默认位置排在前面", engine.KEY_CANDIDATES == ("~/.wxchat-web/wechat-passphrase.json", "~/.wxchat-web/key.txt", "~/.config/wxchat-web/key.txt", "~/.wcdb-key-tool/wechat-passphrase.json"))
 check("agents.py 的说明如实写明：内容会交给模型、消息是不可信输入", "会交给" in agents.__doc__ and "不可信" in agents.__doc__ and "只在没接 agent 时成立" in agents.__doc__)
 

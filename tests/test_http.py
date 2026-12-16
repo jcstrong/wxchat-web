@@ -22,6 +22,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
+os.environ["HERMES_BIN"] = "/nonexistent/hermes"  # 接口测试起的是真实服务：别让它去检测这台机器上真的 hermes（HERMES_BIN 设了就只认它）
 PY = sys.executable
 ZH, GROUP, XRW = "wxid_zhang001", "88888888@chatroom", "fetch"
 
@@ -235,7 +236,7 @@ try:
     check("某天的记录带了范围，游标仍然可用", res["older"]["cursor"] and res["newer"]["cursor"] and res["thread"]["from_ts"] and res["thread"]["until_ts"])
     s, pg, _ = c.get("/api/messages?username=%s&cursor=%s&direction=newer&limit=50" % (ZH, q(res["newer"]["cursor"])))
     check("不带范围、直接用游标往后翻：能越过那一天（网页上“加载后续的消息”的做法）", s == 200 and len(pg["messages"]) == 35 and pg["messages"][0]["date"] == "2026-09-11", "%d 条，%s → %s" % (len(pg["messages"]), pg["messages"][0]["date"], pg["messages"][-1]["date"]))
-    r = ask(c, "上周五产品讨论组聊了什么")
+    r = ask(c, "查 2026-12-04 产品讨论组的聊天记录")  # 写明日期：演示数据是固定日期，写“上周五”会随日历失效
     check("问答：群聊某天记录", r["result"]["type"] == "messages" and r["result"]["contact"]["is_group"] and r["result"]["count"] == 8)
     r = ask(c, "小李上周发我的文件")
     res = r["result"]
@@ -295,7 +296,7 @@ try:
     s, d, _ = c.get("/api/agent/tools/conversations", headers={"Authorization": "Bearer " + new_token})
     check("新令牌可用", s == 200)
     s, d, _ = c.get("/api/settings/agent")
-    check("agent 设置", s == 200 and d["mode"] == "off" and d["remote"] is False and "openclaw" in d and d["poll"]["url"].endswith("/api/agent/next"))
+    check("agent 设置", s == 200 and d["mode"] == "off" and d["remote"] is False and "openclaw" in d and "hermes" in d and d["hermes"]["ok"] is False and d["poll"]["url"].endswith("/api/agent/next"))
     s, d, _ = c.put("/api/settings", {"allowed_hosts": "nas.example.com"})
     check("allowed_hosts 不是列表 → 400", s == 400)
     s, d, _ = c.put("/api/settings", {"allowed_hosts": ["nas.example.com"], "agent_remote": True})

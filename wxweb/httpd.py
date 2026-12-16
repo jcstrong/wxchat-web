@@ -125,10 +125,11 @@ class Handler(BaseHTTPRequestHandler):
             sys.stderr.write("%s [%s] %s\n" % (self.client_address[0], self.log_date_time_string(), fmt % args))
 
     def log_request(self, code="-", size="-"):
-        """访问日志只记路径，不记查询串（L-8）：q= 后面是用户搜过的关键词，落到日志文件里就是明文。"""
+        """访问日志只记路径，不记查询串（L-8）：q= 后面是用户搜过的关键词，落到日志文件里就是明文。
+        请求行本身没解析成功时（400 Bad request）还没有 path 属性：那种情况只记状态码，不能让日志把错误响应也搞挂。"""
         if self.app is not None and self.app.quiet:
             return
-        self.log_message('"%s %s" %s %s', self.command, urlsplit(self.path).path, code, size)
+        self.log_message('"%s %s" %s %s', getattr(self, "command", "-"), urlsplit(getattr(self, "path", "") or "").path, code, size)
 
     def do_GET(self):
         self._handle("GET")
@@ -587,14 +588,15 @@ def h_agent_get(h, m, p):
         "agent_id": s.get("agent_id") or "", "thinking": s.get("thinking") or "low", "timeout": _int(s.get("timeout"), 600),
         "poll": {"url": app.base_url() + "/api/agent/next", "token": app.cfg.data.get("agent_token") or ""},
         "remote": s.get("remote") is True,  # 是否允许非本机的 agent 调用
-        "openclaw": app.bridge.detect(max_age=app.bridge.DETECT_MAX_AGE),  # 检测结果缓存 60 秒，GET 设置页不该每次都起子进程（L-6）
+        "openclaw": app.bridge_for("openclaw").detect(max_age=60),  # 检测结果缓存 60 秒，GET 设置页不该每次起子进程（L-6）
+        "hermes": app.bridge_for("hermes").detect(max_age=60),
     }
     h._json(out)
 
 
 @route("POST", r"/api/settings/agent/connect", "user")
 def h_agent_connect(h, m, p):
-    """“让 agent 接入”：mode = openclaw（自动）| poll（通用协议）| off（断开）。"""
+    """“让 agent 接入”：mode = openclaw | hermes（本机 agent，自动）| poll（通用协议）| off（断开）。"""
     app = h.app
     body = h.body
     mode = str(body.get("mode") or "")
@@ -603,8 +605,40 @@ def h_agent_connect(h, m, p):
         s["mode"] = "off"
     elif mode == "poll":
         s["mode"] = "poll"
+    elif mode == "hermes":
+        bridge = app.bridge_for("hermes")  # 显式的用户操作：重新检测，拿到最新的 profile 列表
+        detected = bridge.detect()
+        if not detected.get("ok"):
+            h._json({"ok": False, "mode": "hermes", "error": detected.get("message"), "agents": []})
+            return
+        ids = [str(a) for a in detected.get("agents") or []]
+        if not ids:
+            raise ApiError(400, "bad_agent", "没有检测到可用的 profile")
+        # agent_id 就是 profile 名，只能是从 hermes profile list 里读出来的：它会作为 -p 的参数值传给命令行，不能随便写（L-5）
+        default = detected.get("agent_id")
+        saved = s.get("agent_id")
+        agent_id = str(body.get("agent_id") or (saved if saved in ids else "") or (default if default in ids else ids[0]))
+        if agent_id not in ids:
+            raise ApiError(400, "bad_agent", "agent_id 不在可用列表里")
+        s.update({
+            "mode": "hermes", "agent_id": agent_id,
+            "thinking": str(body.get("thinking") or s.get("thinking") or "low"),
+            "timeout": max(30, min(_int(body.get("timeout"), _int(s.get("timeout"))) or 600, 3600)),  # 等待时间上限 1 小时
+        })
+        if s["thinking"] not in ("off", "minimal", "low", "medium", "high"):
+            s["thinking"] = "low"
+        app.cfg.data["agent"] = s
+        app.reset_bridge()
+        app.cfg.save()
+        ping = app.bridge_for("hermes").ping(s["agent_id"])
+        h._json({
+            "ok": bool(ping.get("ok")), "mode": "hermes", "agent_id": s["agent_id"], "agents": detected.get("agents") or [],
+            "reply": (ping.get("text") or "").strip()[:40] if ping.get("ok") else "",
+            "error": ping.get("error") or "", "hint": ping.get("hint") or "",
+        })
+        return
     elif mode == "openclaw":
-        detected = app.bridge.detect()  # 显式的用户操作：重新检测，拿到最新的 agent 列表
+        detected = app.bridge_for("openclaw").detect()  # 显式的用户操作：重新检测，拿到最新的 agent 列表
         if not detected.get("ok"):
             h._json({"ok": False, "mode": "openclaw", "error": detected.get("message"), "agents": []})
             return
@@ -613,7 +647,8 @@ def h_agent_connect(h, m, p):
             raise ApiError(400, "bad_agent", "没有检测到可用的 agent")
         # agent_id 只能是检测到的列表里的：它会作为 --agent 的参数值传给命令行，不能随便写（L-5）
         default = detected.get("agent_id")
-        agent_id = str(body.get("agent_id") or (default if default in ids else ids[0]))
+        saved = s.get("agent_id")
+        agent_id = str(body.get("agent_id") or (saved if saved in ids else "") or (default if default in ids else ids[0]))
         if agent_id not in ids:
             raise ApiError(400, "bad_agent", "agent_id 不在可用列表里")
         s.update({
@@ -626,7 +661,7 @@ def h_agent_connect(h, m, p):
         app.cfg.data["agent"] = s
         app.reset_bridge()
         app.cfg.save()
-        ping = app.bridge.ping(s["agent_id"])
+        ping = app.bridge_for("openclaw").ping(s["agent_id"])
         h._json({
             "ok": bool(ping.get("ok")), "mode": "openclaw", "agent_id": s["agent_id"], "agents": detected.get("agents") or [],
             "reply": (ping.get("text") or "").strip()[:40] if ping.get("ok") else "",

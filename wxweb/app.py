@@ -197,9 +197,9 @@ class QueryManager:
         try:
             self.app.require_ready()
             mode = self.app.agent_mode()
-            if mode == "openclaw":
-                by = "openclaw"
-                result = self._via_openclaw(rec)
+            if mode in ("openclaw", "hermes"):
+                by = mode
+                result = self._via_bridge(rec)
             elif mode == "poll":
                 by = "poll"
                 result = self._via_poll(rec)
@@ -227,7 +227,8 @@ class QueryManager:
             "detail": "没接入 agent 时，我只能回答几种固定问法。接入后就可以自由提问，比如总结、归纳、连续追问。",
         }
 
-    def _via_openclaw(self, rec):
+    def _via_bridge(self, rec):
+        """交给本机的 agent（OpenClaw 或 Hermes，看 self.app.bridge 是哪个）：它只负责理解问题、调工具、给结构化结论。"""
         settings = self.app.cfg.data["agent"]
         token = self.issue_token(rec["id"])
         prompt = agents.build_prompt(
@@ -459,8 +460,15 @@ class App:
             threading.Thread(target=self._idle_loop, name="wxchat-idle", daemon=True).start()
 
     def reset_bridge(self):
-        """agent 设置变了之后重建 bridge（它记着 agent 设置和检测结果）。"""
-        self.bridge = agents.OpenClawBridge(self.cfg.data.get("agent") or {}, self.cfg.home)
+        """agent 设置变了之后重建 bridge（它记着 agent 设置和检测结果）。两种本机 agent 的 bridge 都建好，
+        设置页要同时展示两边的检测结果；self.bridge 指向 mode 选中的那个。"""
+        s = self.cfg.data.get("agent") or {}
+        self.openclaw_bridge = agents.OpenClawBridge(s, self.cfg.home)
+        self.hermes_bridge = agents.HermesBridge(s, self.cfg.home)
+        self.bridge = self.hermes_bridge if (s.get("mode") or "off") == "hermes" else self.openclaw_bridge
+
+    def bridge_for(self, mode):
+        return self.hermes_bridge if mode == "hermes" else self.openclaw_bridge
 
     # ------------------------------------------------------------ 引擎
     def reload_engine(self, warm=True):
