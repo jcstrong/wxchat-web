@@ -5,8 +5,8 @@ import { transcript, mergeMsgs, avatarHtml, extOf } from './bubbles.js';
 
 const FILTERS = [['all', '全部'], ['text', '文字'], ['image', '图片'], ['file', '文件'], ['video', '视频'], ['voice', '语音'], ['link', '链接']];
 const SOURCE_ERRORS = new Set(['not_configured', 'data_dir', 'key_file', 'bad_key', 'missing_db', 'no_shard', 'index_failed', 'copy_corrupt', 'io']);
-const BY_NAME = { builtin: '内置问答', openclaw: 'agent', poll: 'agent' };
-const isAgent = by => by === 'openclaw' || by === 'poll';
+const BY_NAME = { builtin: '内置问答', openclaw: 'agent', hermes: 'agent', poll: 'agent' };
+const isAgent = by => by === 'openclaw' || by === 'hermes' || by === 'poll';
 
 const STEPS = {
   builtin: [
@@ -27,6 +27,8 @@ const STEPS = {
     ['整理结果', '按时间排序、呈现答案'],
   ],
 };
+
+STEPS.hermes = STEPS.openclaw;  // Hermes 和 OpenClaw 一样是本机的 agent：流程相同
 
 // 处理中的卡片：后端不报进度，所以前面的步骤依次点亮，最后一步一直转圈直到结果返回
 export function workingCard(by = 'builtin') {
