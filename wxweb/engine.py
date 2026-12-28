@@ -142,6 +142,15 @@ class BaseEngine:
     def cached_count(self):
         return 0
 
+    def media_dir(self):
+        return None
+
+    def aes_cipher(self):
+        return None
+
+    def key_path(self):
+        return ""
+
 
 class DemoEngine(BaseEngine):
     def __init__(self, home):
@@ -169,6 +178,15 @@ class DemoEngine(BaseEngine):
 
     def status(self):
         return {"engine": "demo", "configured": True, "index": {"ready": True, "building": False, "done": 2, "total": 2}}
+
+    def media_dir(self):
+        return self.dir
+
+    def aes_cipher(self):
+        if not hasattr(self, "_aes") or self._aes is None:
+            from .crypto import make_aes
+            self._aes = make_aes()
+        return self._aes
 
 
 class RealEngine(BaseEngine):
@@ -248,6 +266,15 @@ class RealEngine(BaseEngine):
     def cached_count(self):
         with self._lock:
             return len(self._meta)
+
+    def media_dir(self):
+        return os.path.dirname(self.db_dir) if self.db_dir else None
+
+    def aes_cipher(self):
+        return self.aes
+
+    def key_path(self):
+        return self.key_file or ""
 
     # ------------------------------------------------------------ 解密
     def get_db(self, rel):

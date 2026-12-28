@@ -13,17 +13,66 @@ export function avatarHtml(username, name, cls = '', color) {
   return `<span class="av ${cls}" style="background:${color}">${esc(label)}</span>`;
 }
 
-// 图片加载失败（没有头像）时换成首字头像
+// 图片加载失败（没有头像或聊天图片不存在）时降级为占位
 document.addEventListener('error', e => {
   const t = e.target;
-  if (!(t instanceof HTMLImageElement) || !t.dataset || t.dataset.u === undefined) return;
-  noAvatar.add(t.dataset.u);
-  const s = document.createElement('span');
-  s.className = t.className.replace('av-img', '').trim();
-  s.style.background = t.dataset.c;
-  s.textContent = t.dataset.fb;
-  if (t.parentNode) t.replaceWith(s);
+  if (!(t instanceof HTMLImageElement) || !t.dataset) return;
+  if (t.dataset.u !== undefined) {
+    noAvatar.add(t.dataset.u);
+    const s = document.createElement('span');
+    s.className = t.className.replace('av-img', '').trim();
+    s.style.background = t.dataset.c;
+    s.textContent = t.dataset.fb;
+    if (t.parentNode) t.replaceWith(s);
+    return;
+  }
+  if (t.dataset.imgFb !== undefined) {
+    const box = t.closest('.b.img-photo');
+    if (box) {
+      box.classList.remove('img-photo');
+      box.removeAttribute('data-full');
+      box.innerHTML = `${ic('image')}<span>${esc(t.dataset.imgFb)}</span>`;
+    }
+  }
 }, true);
+
+// 点击聊天图片查看大图（lightbox）
+let _lightboxEl = null;
+function closeLightbox() {
+  if (_lightboxEl) {
+    _lightboxEl.remove();
+    _lightboxEl = null;
+  }
+}
+function openLightbox(fullUrl, thumbUrl) {
+  closeLightbox();
+  const wrap = document.createElement('div');
+  wrap.className = 'lightbox';
+  wrap.innerHTML = `<button class="lightbox-close" type="button" aria-label="关闭">${ic('x')}</button><img alt="图片">`;
+  const img = wrap.querySelector('img');
+  let fellBack = false;
+  img.addEventListener('error', () => {
+    if (!fellBack && thumbUrl && img.src !== thumbUrl) {
+      fellBack = true;
+      img.src = thumbUrl;
+    }
+  });
+  img.src = fullUrl || thumbUrl || '';
+  wrap.addEventListener('click', e => {
+    if (e.target === wrap || e.target.closest('.lightbox-close')) closeLightbox();
+  });
+  document.body.appendChild(wrap);
+  _lightboxEl = wrap;
+}
+document.addEventListener('click', e => {
+  const box = e.target.closest && e.target.closest('.b.img-photo');
+  if (!box) return;
+  const img = box.querySelector('img.chat-img');
+  openLightbox(box.dataset.full || '', img ? img.currentSrc || img.src : '');
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && _lightboxEl) closeLightbox();
+});
 
 const EXT = {
   pdf: ['pdf', 'doc'], xls: ['xls', 'xls'], xlsx: ['xls', 'xls'], csv: ['xls', 'xls'],
@@ -50,8 +99,12 @@ function linkHtml(m) {
 export function bubbleBody(m) {
   switch (m.type) {
     case 'image':
+      if (m.image && (m.image.thumb || m.image.url)) {
+        return `<div class="b img img-photo" data-full="${esc(m.image.url || m.image.thumb)}"><img class="chat-img" src="${esc(m.image.thumb || m.image.url)}" alt="图片" decoding="async" loading="lazy" data-img-fb="${esc(m.title || '图片')}"></div>`;
+      }
+      return `<div class="b img">${ic('image')}<span>${esc(m.title || '图片')}</span></div>`;
     case 'sticker':
-      return `<div class="b img">${ic('image')}<span>${esc(m.title || (m.type === 'sticker' ? '表情' : '图片'))}</span></div>`;
+      return `<div class="b img">${ic('image')}<span>${esc(m.title || '表情')}</span></div>`;
     case 'video':
       return `<div class="b video">${ic('play')}<span>${esc(m.title || '视频')}${m.duration ? ' · ' + esc(fmtDur(m.duration)) : ''}</span></div>`;
     case 'voice':

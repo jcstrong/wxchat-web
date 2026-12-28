@@ -139,6 +139,7 @@
 
 - `file`：`file: {name, size, ext}`
 - `link`：`link: {title, url, source, desc}`
+- `image`：`image: {url, thumb}`（指向 `GET /api/image`）
 - `voice` / `video` / `call`：`duration`（秒）
 - `quote`：`quote: {name, text}`（被引用的人和内容）
 - 没装可选依赖 `zstandard` 时，图片、文件、链接等消息只能显示成占位文字。
@@ -162,6 +163,18 @@
 #### `GET /api/avatar/{username}`
 
 头像图片（JPEG / PNG / GIF / WebP）。没有头像返回 404。支持 `ETag` / `If-None-Match`，返回 304 表示没变。
+
+#### `GET /api/image?username=&id=&thumb=`
+
+聊天图片（JPEG / PNG / GIF / WebP / BMP）。
+
+| 参数 | 说明 |
+|---|---|
+| `username` | 必填，会话的微信内部 ID |
+| `id` | 必填，消息的 `id`（形如 `message/message_0.db:117`） |
+| `thumb` | 可选，`1` 或 `true` 时优先返回缩略图 |
+
+自动定位并解密本地图片（支持明文、旧版 XOR、微信 4.x V1/V2 `.dat` 以及 `hardlink.db` 映射）。找不到或无法解密返回 404，缺少参数返回 400。支持 `ETag` / `If-None-Match`，返回 304 表示没变。
 
 ### 问答
 

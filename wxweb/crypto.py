@@ -39,6 +39,21 @@ class _CommonCrypto:
             raise RuntimeError("CCCrypt failed: %d" % rc)
         return out.raw[: moved.value]
 
+    def decrypt_ecb(self, key, data):
+        out = ctypes.create_string_buffer(len(data) + 32)
+        moved = ctypes.c_size_t(0)
+        rc = self._fn(
+            _OP_DECRYPT, _ALG_AES, 2,  # kCCOptionECBMode
+            key, len(key),
+            None,
+            data, len(data),
+            out, len(out),
+            ctypes.byref(moved),
+        )
+        if rc != 0:
+            raise RuntimeError("CCCrypt failed: %d" % rc)
+        return out.raw[: moved.value]
+
 
 class _Cryptography:
     def __init__(self):
@@ -50,6 +65,10 @@ class _Cryptography:
         dec = self._Cipher(self._algorithms.AES(key), self._modes.CBC(iv)).decryptor()
         return dec.update(data) + dec.finalize()
 
+    def decrypt_ecb(self, key, data):
+        dec = self._Cipher(self._algorithms.AES(key), self._modes.ECB()).decryptor()
+        return dec.update(data) + dec.finalize()
+
 
 class _PyCryptodome:
     def __init__(self):
@@ -59,6 +78,9 @@ class _PyCryptodome:
 
     def decrypt(self, key, iv, data):
         return self._AES.new(key, self._AES.MODE_CBC, iv).decrypt(data)
+
+    def decrypt_ecb(self, key, data):
+        return self._AES.new(key, self._AES.MODE_ECB).decrypt(data)
 
 
 def make_aes():

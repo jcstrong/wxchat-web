@@ -10,17 +10,22 @@
     invalidate(rel) -> 丢弃该库的解密副本
 以及属性 my_username（自己的微信内部 id）。
 """
+import os
 import re
 import sqlite3
 import threading
 import time
+import urllib.parse
 
-from .decoder import TYPE_VALUES, decode_content
+from . import media
+from .decoder import TYPE_VALUES, decode_content, split_type
 from .errors import EngineError
 from .util import sqlite_ro_uri, table_name, ts_to_str
 
 TABLE_RE = re.compile(r"^Msg_[0-9a-f]{32}$")
 _COLS = "local_id, local_type, real_sender_id, create_time, message_content, WCDB_CT_message_content"
+_HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_MAX_IMAGE_BYTES = 50 * 1024 * 1024
 _MAX_LIMIT = 200
 _MAX_INT = 2 ** 63 - 1  # SQLite 的整数是 64 位；超出范围的值绑定时会抛 OverflowError
 _ME = {"username": "", "name": "我", "remark": "", "nickname": "我", "alias": "", "is_me": True, "is_group": False, "kind": "me"}
@@ -55,6 +60,10 @@ class Queries:
         self._contacts_gen = None
         self._md5_user = None
         self._stats = {}
+        self._hardlink_meta = None
+        self._dir2id = None
+        self._dir2id_gen = None
+        self._v2_keys_cache = None
         # 一把锁管三件事：缓存的读写、执行查询、打开和关闭连接。
         # 执行查询和关连接必须互斥：在别的线程正在读的时候关掉它用的连接，整个进程会段错误。
         self._lock = threading.RLock()
@@ -253,6 +262,10 @@ class Queries:
         with self._lock:
             self._md5_user = None
             self._stats = {}
+            self._hardlink_meta = None
+            self._dir2id = None
+            self._dir2id_gen = None
+            self._v2_keys_cache = None
 
     @staticmethod
     def _filter(types, q, from_ts=None, until_ts=None):
@@ -351,6 +364,13 @@ class Queries:
             "sender": "我" if who["is_me"] else who["name"], "sender_username": sender, "me": bool(who["is_me"]),
         }
         msg.update(d)
+        if msg.get("type") == "image" and conv.get("username"):
+            u_q = urllib.parse.quote(conv["username"], safe="")
+            id_q = urllib.parse.quote(msg["id"], safe="")
+            msg["image"] = {
+                "url": "/api/image?username=%s&id=%s" % (u_q, id_q),
+                "thumb": "/api/image?username=%s&id=%s&thumb=1" % (u_q, id_q),
+            }
         return msg
 
     def messages(self, username, cursor=None, direction="latest", limit=50, types=None, q=None, around_ts=None, from_ts=None, until_ts=None):
@@ -493,6 +513,126 @@ class Queries:
                     out.append(m)
         out.sort(key=lambda m: -m["ts"])
         return out[: max(1, min(int(limit or 100), _MAX_LIMIT))]
+
+    def _v2_keys(self):
+        media_dir = self.engine.media_dir()
+        key_path = self.engine.key_path()
+        try:
+            key_mtime = int(os.path.getmtime(key_path)) if key_path else 0
+        except OSError:
+            key_mtime = 0
+        sig = (media_dir, self.engine.my_username, key_path, key_mtime)
+        with self._lock:
+            if self._v2_keys_cache and self._v2_keys_cache[0] == sig:
+                return self._v2_keys_cache[1]
+        keys = media.discover_v2_keys(media_dir, self.engine.my_username, key_path)
+        with self._lock:
+            self._v2_keys_cache = (sig, keys)
+        return keys
+
+    def _hardlink_lookup(self, md5s):
+        if not md5s:
+            return []
+        rel = "hardlink/hardlink.db"
+        try:
+            self.engine.get_db(rel)
+            gen = self.engine.generation(rel)
+        except EngineError:
+            return []
+        try:
+            with self._lock:
+                meta = self._hardlink_meta
+                if meta is None or meta[0] != gen:
+                    rows = self._run(rel, "SELECT name FROM sqlite_master WHERE type='table'")
+                    names = {r[0] for r in rows}
+                    tbl = "image_hardlink_info_v4" if "image_hardlink_info_v4" in names else ("image_hardlink_info_v3" if "image_hardlink_info_v3" in names else None)
+                    info = None
+                    if tbl:
+                        cols = [r[1] for r in self._run(rel, 'PRAGMA table_info("%s")' % tbl)]
+                        md5_col = "md5" if "md5" in cols else ("md5_hash" if "md5_hash" in cols else None)
+                        if md5_col and "dir1" in cols and "dir2" in cols and "file_name" in cols:
+                            dir_tbl = "dir2id" if "dir2id" in names else None
+                            dir_col = None
+                            if dir_tbl:
+                                dcols = [r[1] for r in self._run(rel, 'PRAGMA table_info("%s")' % dir_tbl)]
+                                dir_col = "username" if "username" in dcols else (dcols[1] if len(dcols) > 1 else (dcols[0] if dcols else None))
+                            info = (tbl, md5_col, "dir1", "dir2", "file_name", dir_tbl, dir_col)
+                    meta = (gen, info)
+                    self._hardlink_meta = meta
+                info = meta[1]
+                if not info:
+                    return []
+                tbl, md5_col, dir1_col, dir2_col, fname_col, dir_tbl, dir_col = info
+                if dir_tbl and dir_col and (self._dir2id is None or self._dir2id_gen != gen):
+                    drows = self._run(rel, 'SELECT rowid, "%s" FROM "%s"' % (dir_col, dir_tbl))
+                    self._dir2id = {int(rid): str(val or "") for rid, val in drows}
+                    self._dir2id_gen = gen
+                d2i = self._dir2id or {}
+                norm = sorted({m.lower() for m in md5s if m})
+                if not norm:
+                    return []
+                ph = ",".join("?" * len(norm))
+                found = self._run(
+                    rel,
+                    'SELECT "%s", "%s", "%s" FROM "%s" WHERE lower("%s") IN (%s)' % (dir1_col, dir2_col, fname_col, tbl, md5_col, ph),
+                    norm,
+                )
+        except EngineError:
+            return []
+        out = []
+        for d1, d2, fname in found:
+            s1 = d2i.get(int(d1), str(d1 or "")) if isinstance(d1, int) else str(d1 or "")
+            s2 = d2i.get(int(d2), str(d2 or "")) if isinstance(d2, int) else str(d2 or "")
+            if s1 and s2 and fname:
+                out.append((s1, s2, str(fname)))
+        return out
+
+    def image(self, username, msg_id, thumb=False):
+        """定位并解密一条图片消息对应的本地图片，返回 (bytes, mime) 或 None。"""
+        if not username or not msg_id or ":" not in msg_id:
+            return None
+        rel, lid_s = msg_id.rsplit(":", 1)
+        if rel not in self.shards_for(username):
+            return None
+        try:
+            lid = _sq(lid_s)
+        except (TypeError, ValueError, EngineError):
+            return None
+        table = table_name(username)
+        try:
+            rows = self._run(
+                rel,
+                'SELECT local_type, create_time, message_content, WCDB_CT_message_content, packed_info_data FROM "%s" WHERE local_id = ? LIMIT 1' % table,
+                (lid,),
+            )
+        except EngineError:
+            return None
+        if not rows:
+            return None
+        local_type, create_time, content, ct, packed_info = rows[0]
+        if split_type(local_type)[0] != 3:
+            return None
+        media_dir = self.engine.media_dir()
+        if not media_dir:
+            return None
+        xml = self.engine.decoder(rel).text(content, ct)
+        refs = media.extract_image_refs(xml, packed_info)
+        md5s = [r for r in refs if _HEX32_RE.match(r)]
+        hardlink_rows = self._hardlink_lookup(md5s)
+        path = media.find_image_file(media_dir, username, create_time, refs, thumb=thumb, hardlink_rows=hardlink_rows)
+        if not path:
+            return None
+        try:
+            if os.path.getsize(path) > _MAX_IMAGE_BYTES:
+                return None
+            with open(path, "rb") as f:
+                raw = f.read(_MAX_IMAGE_BYTES + 1)
+            if len(raw) > _MAX_IMAGE_BYTES:
+                return None
+        except OSError:
+            return None
+        v2_keys, xor_keys = self._v2_keys()
+        return media.decrypt_dat(raw, aes=self.engine.aes_cipher(), v2_keys=v2_keys, xor_keys=xor_keys)
 
     def avatar(self, username):
         """从头像库取头像，返回 (bytes, mime) 或 None。"""

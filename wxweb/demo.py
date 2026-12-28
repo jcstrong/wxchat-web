@@ -5,6 +5,7 @@
 也让开发、截图、自动化测试不必接触真实聊天记录。里面的人名和内容全部是编的。
 """
 import datetime
+import hashlib
 import os
 import random
 import sqlite3
@@ -66,6 +67,40 @@ def _png(rgb, size=96):
             + chunk(b"IDAT", zlib.compress(row * size, 9)) + chunk(b"IEND", b""))
 
 
+def _sample_png(c1, c2, c3, width=320, height=200):
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    rows = []
+    for y in range(height):
+        if y < height // 3:
+            rgb = c1
+        elif y < (height * 2) // 3:
+            rgb = c2
+        else:
+            rgb = c3
+        line = bytearray(1 + width * 3)
+        for x in range(width):
+            if (x // 24 + y // 24) % 2 == 0:
+                r, g, b = rgb
+            else:
+                r, g, b = min(255, rgb[0] + 28), min(255, rgb[1] + 28), min(255, rgb[2] + 28)
+            i = 1 + x * 3
+            line[i] = r
+            line[i + 1] = g
+            line[i + 2] = b
+        rows.append(bytes(line))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"".join(rows), 6)) + chunk(b"IEND", b""))
+
+
+DEMO_IMAGES = (
+    (ZH, "2026-09", "a1b2c3d4e5f60718293a4b5c6d7e8f01", ((59, 130, 246), (14, 165, 164), (241, 245, 249))),
+    (LL, "2026-12", "b2c3d4e5f60718293a4b5c6d7e8f0102", ((236, 72, 153), (139, 92, 246), (253, 242, 248))),
+    (GROUP, "2026-12", "c3d4e5f60718293a4b5c6d7e8f010203", ((16, 185, 129), (245, 158, 11), (236, 253, 245))),
+)
+
+
 def _lines(target, rows):
     """把 (时间, 发送者, 文字) 追加为 [ts, sender, 类型, 内容]，调用方在前面补上会话。"""
     for ts, who, text in rows:
@@ -94,7 +129,7 @@ def _collect():
     m += [
         [ZH, T("2024-03-18 21:09"), "", 10000, "你已添加了张三，现在可以开始聊天了"],
         [ZH, T("2026-09-10 09:15"), ZH, TV(49, 6), file_xml("Q4预算表.xlsx", 241664, "xlsx")],
-        [ZH, T("2026-09-10 14:02"), ME, 3, '<msg><img md5="demo" length="102400"/></msg>'],
+        [ZH, T("2026-09-10 14:02"), ME, 3, '<msg><img md5="a1b2c3d4e5f60718293a4b5c6d7e8f01" length="102400"/></msg>'],
         [ZH, T("2026-09-10 18:30"), ZH, 34, '<msg><voicemsg voicelength="12000"/></msg>'],
         [ZH, T("2026-09-11 08:52"), ZH, TV(49, 5), link_xml("Q4 排期说明", "https://docs.example.com/q4-plan", "团队文档")],
         [ZH, T("2026-09-11 16:10"), ME, 10002, '<sysmsg type="revokemsg"><revokemsg><newmsginfo><![CDATA["我" 撤回了一条消息]]></newmsginfo></revokemsg></sysmsg>'],
@@ -143,7 +178,7 @@ def _collect():
         ("2026-12-05 10:16", LL, "See you at the museum then!"), ("2026-12-05 10:18", ME, "See you tomorrow!"),
     ])
     m += [[LL] + row for row in l]
-    m.append([LL, T("2026-12-04 20:30"), LL, 3, '<msg><img md5="demo" length="204800"/></msg>'])
+    m.append([LL, T("2026-12-04 20:30"), LL, 3, '<msg><img md5="b2c3d4e5f60718293a4b5c6d7e8f0102" length="204800"/></msg>'])
 
     m.append([LM, T("2026-12-03 14:22"), LM, TV(49, 6), file_xml("Q3复盘.pdf", 1887436, "pdf")])
     m.append([LM, T("2026-12-03 14:23"), ME, 1, "收到，我看一下"])
@@ -176,7 +211,7 @@ def _collect():
     ])
     m += [[GROUP] + row for row in g]
     m.append([GROUP, T("2026-12-04 12:41"), ME, 43, '<msg><videomsg length="50331648" playlength="140"/></msg>'])
-    m.append([GROUP, T("2026-12-04 15:58"), LIU, 3, '<msg><img md5="demo" length="307200"/></msg>'])
+    m.append([GROUP, T("2026-12-04 15:58"), LIU, 3, '<msg><img md5="c3d4e5f60718293a4b5c6d7e8f010203" length="307200"/></msg>'])
 
     c = []
     _lines(c, [("2026-12-04 15:30", CHEN, "会议室投影仪有点问题，我找人看了"), ("2026-12-04 15:32", ME, "好，谢谢")])
@@ -272,4 +307,14 @@ def build(root):
         conn.commit()
     finally:
         conn.close()
+    for conv, month, md5, colors in DEMO_IMAGES:
+        img_dir = os.path.join(root, "msg", "attach", hashlib.md5(conv.encode("utf-8")).hexdigest(), month, "Img")
+        os.makedirs(img_dir, exist_ok=True)
+        full_png = _sample_png(*colors, width=320, height=200)
+        thumb_png = _sample_png(*colors, width=160, height=100)
+        for name, data in ((md5 + ".dat", full_png), (md5 + "_t.dat", thumb_png)):
+            fp = os.path.join(img_dir, name)
+            with open(fp, "wb") as f:
+                f.write(data)
+            os.chmod(fp, 0o600)
     return {"shards": [rel for rel, _ in groups], "tables": tables}

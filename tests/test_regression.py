@@ -1254,6 +1254,134 @@ t8.join(20)
 e8 = res8.get("err")
 check("索引建立失败后，等着的线程两秒左右就得到 index_failed", not t8.is_alive() and isinstance(e8, EngineError) and e8.code == "index_failed", e8)
 
+# ====================================================================== 图片解密与 /api/image 接口
+print("\n== 图片解密 / 路径解析 / /api/image ==")
+import struct as _struct
+from wxweb import crypto, media
+
+_aes = crypto.make_aes()
+# NIST FIPS-197 Appendix B AES-128-ECB test vector
+_nist_key = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
+_nist_pt = bytes.fromhex("3243f6a8885a308d313198a2e0370734")
+_nist_ct = bytes.fromhex("3925841d02dc09fbdc118597196a0b32")
+check("AES-128-ECB 解密符合 NIST 测试向量", _aes.decrypt_ecb(_nist_key, _nist_ct) == _nist_pt)
+
+
+def _encrypt_ecb_via_cbc_or_openssl(key, pt):
+    # 使用 openssl 加密测试数据（零依赖），若没有 openssl 则跳过容器构造
+    import subprocess
+    r = subprocess.run(
+        ["openssl", "enc", "-aes-128-ecb", "-K", key.hex(), "-nopad"],
+        input=pt, capture_output=True, check=True,
+    )
+    return r.stdout
+
+
+def _pack_vx(magic, key, plain, aes_size, xor_size, xor_key):
+    aes_pt = plain[:aes_size]
+    pad_len = 16 - (aes_size % 16)
+    aes_padded = aes_pt + bytes([pad_len]) * pad_len
+    aes_ct = _encrypt_ecb_via_cbc_or_openssl(key, aes_padded)
+    mid = plain[aes_size:len(plain) - xor_size] if xor_size else plain[aes_size:]
+    tail = bytes(b ^ xor_key for b in plain[len(plain) - xor_size:]) if xor_size else b""
+    return magic + _struct.pack("<IIB", aes_size, xor_size, 0) + aes_ct + mid + tail
+
+
+_sample_img = demo._sample_png((10, 20, 30), (40, 50, 60), (70, 80, 90), width=32, height=24)
+check("decrypt_dat 明文 PNG", media.decrypt_dat(_sample_img) == (_sample_img, "image/png"))
+_xor_img = bytes(b ^ 0x5A for b in _sample_img)
+check("decrypt_dat 旧版单字节 XOR", media.decrypt_dat(_xor_img) == (_sample_img, "image/png"))
+_v1_dat = _pack_vx(media.V1_MAGIC, media.V1_AES_KEY, _sample_img, 40, 16, 0x3C)
+check("decrypt_dat V1 容器（固定密钥 + 自动推导尾段 XOR）", media.decrypt_dat(_v1_dat, aes=_aes) == (_sample_img, "image/png"))
+_v2_key = b"1234567890abcdef"
+_v2_dat = _pack_vx(media.V2_MAGIC, _v2_key, _sample_img, 32, 12, 0xA5)  # 恰好 16 的倍数，测试满块 PKCS#7 padding
+check("decrypt_dat V2 容器（动态密钥 + 满块对齐 + 尾段 XOR）", media.decrypt_dat(_v2_dat, aes=_aes, v2_keys=(_v2_key,)) == (_sample_img, "image/png"))
+# 也测试没有 tail 匹配时回退到传入的 xor_keys
+_v2_bad = _pack_vx(media.V2_MAGIC, b"aaaaaaaaaaaaaaaa", _sample_img, 32, 8, 0x11)
+check("decrypt_dat V2 密钥错误返回 None", media.decrypt_dat(_v2_bad, aes=_aes, v2_keys=(_v2_key,)) is None)
+
+# extract_image_refs：XML + protobuf
+_md5_xml = "0123456789abcdef0123456789abcdef"
+_md5_pb = "fedcba9876543210fedcba9876543210"
+# 构造 protobuf field 3 (tag=0x1a) 嵌套 field 1 (tag=0x0a) 包含 32 字节 md5
+_pb_inner = b"\x0a\x20" + _md5_pb.encode("ascii")
+_pb_outer = b"\x1a" + bytes([len(_pb_inner)]) + _pb_inner
+_refs = media.extract_image_refs('<msg><img md5="%s"/></msg>' % _md5_xml.upper(), _pb_outer)
+check("extract_image_refs 从 XML 和 protobuf 提取 MD5", _refs == [_md5_xml, _md5_pb], _refs)
+
+# hardlink/hardlink.db 解析
+_hl_dir = os.path.join(WORK, "hl_test")
+_hl_db_dir = os.path.join(_hl_dir, "hardlink")
+os.makedirs(_hl_db_dir, exist_ok=True)
+_hl_conn = sqlite3.connect(os.path.join(_hl_db_dir, "hardlink.db"))
+_hl_conn.executescript(
+    "CREATE TABLE dir2id (username TEXT);"
+    "INSERT INTO dir2id(rowid, username) VALUES (1, 'hashdir1');"
+    "INSERT INTO dir2id(rowid, username) VALUES (2, '2025-01');"
+    "CREATE TABLE image_hardlink_info_v4 (md5 TEXT, dir1 INTEGER, dir2 INTEGER, file_name TEXT);"
+    "INSERT INTO image_hardlink_info_v4 VALUES ('%s', 1, 2, 'mapped_pic.dat');" % _md5_pb
+)
+_hl_conn.commit()
+_hl_conn.close()
+_hl_img_dir = os.path.join(_hl_dir, "msg", "attach", "hashdir1", "2025-01", "Img")
+os.makedirs(_hl_img_dir, exist_ok=True)
+with open(os.path.join(_hl_img_dir, "mapped_pic.dat"), "wb") as _f:
+    _f.write(_sample_img)
+
+
+class _HlEngine(engine.BaseEngine):
+    my_username = "me"
+
+    def get_db(self, rel):
+        p = os.path.join(_hl_dir, rel)
+        if not os.path.isfile(p):
+            raise EngineError("missing_db", rel)
+        return p
+
+    def media_dir(self):
+        return _hl_dir
+
+    def aes_cipher(self):
+        return _aes
+
+
+_hl_q = query.Queries(_HlEngine())
+_hl_rows = _hl_q._hardlink_lookup([_md5_pb])
+check("hardlink.db v4 + dir2id 查出目录和文件名", _hl_rows == [("hashdir1", "2025-01", "mapped_pic.dat")], _hl_rows)
+_hl_found = media.find_image_file(_hl_dir, "other_user", 0, [_md5_pb], thumb=False, hardlink_rows=_hl_rows)
+check("find_image_file 通过 hardlink 定位文件", _hl_found and _hl_found.endswith("mapped_pic.dat"), _hl_found)
+
+# /api/image 接口（演示模式）
+_img_msgs = q.messages(ZH, types="image", limit=5)["messages"]
+check("消息列表中的图片消息带 image 字段", bool(_img_msgs) and "image" in _img_msgs[0] and _img_msgs[0]["image"]["url"].startswith("/api/image?"), _img_msgs[0].get("image") if _img_msgs else None)
+_img_msg = _img_msgs[0]
+_img_app = types.SimpleNamespace(
+    demo=True, demo_gate=False, cfg=types.SimpleNamespace(data={}), quiet=True,
+    queries=q, is_authenticated=lambda cookie: True,
+)
+_h_img = call(_img_app, "GET", _img_msg["image"]["url"])
+check("/api/image 返回 200 和 image/png", _h_img.status == 200 and _h_img.header("Content-Type") == "image/png" and _h_img.wfile.getvalue()[:8] == b"\x89PNG\r\n\x1a\n", (_h_img.status, _h_img.header("Content-Type"), len(_h_img.wfile.getvalue())))
+_etag = _h_img.header("ETag")
+_h_304 = call(_img_app, "GET", _img_msg["image"]["url"], headers={"If-None-Match": _etag})
+check("/api/image 支持 ETag / 304", _h_304.status == 304 and not _h_304.wfile.getvalue(), _h_304.status)
+_h_thumb = call(_img_app, "GET", _img_msg["image"]["thumb"])
+check("/api/image thumb=1 返回缩略图", _h_thumb.status == 200 and _h_thumb.header("Content-Type") == "image/png" and len(_h_thumb.wfile.getvalue()) < len(_h_img.wfile.getvalue()), (len(_h_thumb.wfile.getvalue()), len(_h_img.wfile.getvalue())))
+_h_400 = call(_img_app, "GET", "/api/image?username=" + urllib.parse.quote(ZH))
+check("/api/image 缺少 id → 400", _h_400.status == 400, _h_400.status)
+_h_404 = call(_img_app, "GET", "/api/image?username=" + urllib.parse.quote(ZH) + "&id=message/message_0.db:999999")
+check("/api/image 不存在的消息 → 404", _h_404.status == 404, _h_404.status)
+# 非图片消息应返回 404
+_txt_msg = q.messages(ZH, types="text", limit=1)["messages"][0]
+_h_txt = call(_img_app, "GET", "/api/image?username=%s&id=%s" % (urllib.parse.quote(ZH), urllib.parse.quote(_txt_msg["id"])))
+check("/api/image 非图片消息 → 404", _h_txt.status == 404, _h_txt.status)
+# 未登录应返回 401
+_unauth_app = types.SimpleNamespace(
+    demo=False, demo_gate=False, cfg=types.SimpleNamespace(data={}), quiet=True,
+    queries=q, is_authenticated=lambda cookie: False,
+)
+_h_401 = call(_unauth_app, "GET", _img_msg["image"]["url"])
+check("/api/image 未登录 → 401", _h_401.status == 401, _h_401.status)
+
 
 check("测试全程标准错误没有被留在重定向状态（否则报错信息会被吞掉）", sys.stderr is STDERR0, sys.stderr)
 

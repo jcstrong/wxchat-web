@@ -8,6 +8,7 @@
 
 所有请求都先校验 Host 头（只接受 IP、localhost 和设置里允许的主机名），用来挡 DNS rebinding。
 """
+import collections
 import hashlib
 import hmac
 import ipaddress
@@ -40,6 +41,11 @@ CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe
        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 ROUTES = []
 _AVATARS = {}
+_IMAGES = collections.OrderedDict()
+_IMAGES_LOCK = threading.Lock()
+_IMAGES_BYTES = 0
+_IMAGES_MAX = 64
+_IMAGES_MAX_BYTES = 32 * 1024 * 1024
 _SETUP_LOCK = threading.Lock()  # 把“判断是否已设置 → 校验 → 写盘”整段串起来，并发的两个首次设置请求不能都通过判断（S-1）
 
 
@@ -756,6 +762,56 @@ def h_avatar(h, m, p):
         if len(_AVATARS) > 5000:
             _AVATARS.clear()
         _AVATARS[username] = hit
+    if (h.headers.get("If-None-Match") or "").strip("\"") == hit[2]:
+        h.send_response(304)
+        h.send_header("ETag", '"%s"' % hit[2])
+        h.send_header("Cache-Control", "private, max-age=86400")
+        h.end_headers()
+        return
+    h.send_response(200)
+    h.send_header("Content-Type", hit[1])
+    h.send_header("Content-Length", str(len(hit[0])))
+    h.send_header("Cache-Control", "private, max-age=86400")
+    h.send_header("ETag", '"%s"' % hit[2])
+    h.end_headers()
+    if h.command != "HEAD":
+        h.wfile.write(hit[0])
+
+
+def _cache_image(key, entry):
+    global _IMAGES_BYTES
+    size = len(entry[0])
+    if size > _IMAGES_MAX_BYTES:
+        return
+    with _IMAGES_LOCK:
+        old = _IMAGES.pop(key, None)
+        if old:
+            _IMAGES_BYTES -= len(old[0])
+        while _IMAGES and (len(_IMAGES) >= _IMAGES_MAX or _IMAGES_BYTES + size > _IMAGES_MAX_BYTES):
+            _, ev = _IMAGES.popitem(last=False)
+            _IMAGES_BYTES -= len(ev[0])
+        _IMAGES[key] = entry
+        _IMAGES_BYTES += size
+
+
+@route("GET", r"/api/image", "user")
+def h_image(h, m, p):
+    username = p.get("username") or ""
+    msg_id = p.get("id") or ""
+    if not username or not msg_id:
+        raise ApiError(400, "bad_request", "缺少 username 或 id")
+    thumb = str(p.get("thumb") or "").lower() in ("1", "true")
+    key = (username, msg_id, thumb)
+    with _IMAGES_LOCK:
+        hit = _IMAGES.get(key)
+        if hit:
+            _IMAGES.move_to_end(key)
+    if not hit or time.time() - hit[3] > 3600:
+        got = h.app.queries.image(username, msg_id, thumb=thumb)
+        if not got:
+            raise ApiError(404, "not_found", "没有找到图片")
+        hit = (got[0], got[1], hashlib.md5(got[0]).hexdigest(), time.time())
+        _cache_image(key, hit)
     if (h.headers.get("If-None-Match") or "").strip("\"") == hit[2]:
         h.send_response(304)
         h.send_header("ETag", '"%s"' % hit[2])
