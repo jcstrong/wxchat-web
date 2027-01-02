@@ -4,6 +4,11 @@ import html
 import re
 
 try:
+    import compression.zstd as _stdlib_zstd
+except Exception:
+    _stdlib_zstd = None
+
+try:
     import zstandard as _zstd
 except Exception:  # 可选依赖：没装时，压缩存储的内容只能显示占位
     _zstd = None
@@ -76,16 +81,30 @@ class ContentDecoder:
     def _dctx(self, did):
         ctx = self._ctx.get(did)
         if ctx is None:
-            kw = {}
-            if did is not None:
-                kw["dict_data"] = _zstd.ZstdCompressionDict(self.dicts[did])
-            ctx = _zstd.ZstdDecompressor(**kw)
+            if _stdlib_zstd is not None:
+                if did is not None:
+                    blob = self.dicts[did]
+                    try:
+                        ctx = _stdlib_zstd.ZstdDict(blob)
+                    except ValueError:
+                        ctx = _stdlib_zstd.ZstdDict(blob, is_raw=True)
+                else:
+                    ctx = False
+            else:
+                kw = {}
+                if did is not None:
+                    kw["dict_data"] = _zstd.ZstdCompressionDict(self.dicts[did])
+                ctx = _zstd.ZstdDecompressor(**kw)
             self._ctx[did] = ctx
         return ctx
 
     def _try(self, did, data):
         try:
-            out = self._dctx(did).decompressobj().decompress(data)
+            if _stdlib_zstd is not None:
+                d = self._dctx(did)
+                out = _stdlib_zstd.decompress(data, zstd_dict=d) if d else _stdlib_zstd.decompress(data)
+            else:
+                out = self._dctx(did).decompressobj().decompress(data)
         except Exception:
             return None
         try:
@@ -94,12 +113,18 @@ class ContentDecoder:
             return out.decode("utf-8", "replace")
 
     def _zstd_text(self, b, ct):
-        if _zstd is None:
+        if _stdlib_zstd is None and _zstd is None:
             return ""
         plan = self._plan.get(ct)
         tries = []
         if plan:
             tries.append(plan)
+        if b[:4] == ZSTD_MAGIC:
+            if (None, 0) not in tries:
+                tries.append((None, 0))
+            for did in self.dicts:
+                if (did, 0) not in tries:
+                    tries.append((did, 0))
         if ct == 4 and len(b) > 4:
             head = b[:4]
             for did in (int.from_bytes(head, "little"), int.from_bytes(head, "big")):
@@ -110,6 +135,12 @@ class ContentDecoder:
             for did in self.dicts:
                 if (did, 4) not in tries:
                     tries.append((did, 4))
+        elif ct == 3:
+            if (None, 0) not in tries:
+                tries.append((None, 0))
+            for did in self.dicts:
+                if (did, 0) not in tries:
+                    tries.append((did, 0))
         else:
             if (None, 0) not in tries:
                 tries.append((None, 0))
@@ -122,7 +153,7 @@ class ContentDecoder:
 
 
 def _tag(xml, tag):
-    m = re.search(r"<%s>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</%s>" % (tag, tag), xml or "", re.S)
+    m = re.search(r"<%s(?:\s[^>]*)?>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</%s>" % (tag, tag), xml or "", re.S)
     return html.unescape(m.group(1).strip()) if m else ""
 
 
@@ -159,9 +190,9 @@ def decode_content(text, local_type):
     xml = text or ""
     out = {"type": "other", "text": "", "title": "", "file": None, "link": None, "duration": None, "quote": None}
 
-    if sub == 57 and base != 49 and "<refermsg>" in xml:
+    if sub == 57 and "<refermsg>" in xml:
         out["quote"] = _quote(xml)
-        if base == 1:
+        if base in (1, 49):
             title = _tag(xml, "title")
             out.update(type="quote", text=title or "「消息」", title=title)
             return out
@@ -219,7 +250,7 @@ def decode_content(text, local_type):
             m = re.search(r'<dataitem\b[^>]*\bcount="(\d+)"', xml)
             out.update(type="forward", text="[聊天记录]" + (" · %s 条" % m.group(1) if m else ""), title=title)
         elif kind == "channels":
-            out.update(type="channels", text="[视频号] " + (title or _tag(xml, "nickname")))
+            out.update(type="channels", text="[视频号] " + (title or _tag(xml, "desc") or _tag(xml, "nickname")))
         elif kind == "music":
             out.update(type="music", text="[音乐] " + title)
         elif kind == "sticker":
@@ -228,6 +259,21 @@ def decode_content(text, local_type):
             out.update(type="video", text="[视频] " + (title or ""), title=title)
         elif kind == "location":
             out.update(type="location", text="[位置] " + (title or ""))
+        elif sub == 62 and ("<patMsg>" in xml or "<patinfo>" in xml or "<template>" in xml or "<templete>" in xml):
+            tpl = _tag(xml, "template") or _tag(xml, "templete")
+            cleaned = re.sub(r"\$\{[^}]+\}", "", tpl).strip() if tpl else ""
+            out.update(type="system", text=cleaned or "拍了拍")
+        elif sub == 74 and title:
+            size = _int(_tag(xml, "totallen"))
+            out.update(type="file", text="[文件] " + title, title=title,
+                       file={"name": title, "size": size, "ext": _tag(xml, "fileext")})
+        elif sub == 53:
+            out.update(type="text", text=title or "[群接龙]")
+        elif sub == 87:
+            out.update(type="system", text="[群公告] " + title if title else "[群公告]")
+        elif sub == 24:
+            note = title or des
+            out.update(type="app", text="[笔记] " + note if note else "[笔记]", title=note)
         else:
             out.update(type="app", text=("[%s] %s" % (sub, title)) if title else "[消息]")
     elif base == 51:

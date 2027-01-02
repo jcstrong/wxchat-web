@@ -83,13 +83,21 @@ def protocol_doc():
     return _TOOLS_DOC.format(base="http://127.0.0.1:<端口>", token="<令牌>") + "\n" + _RESULT_DOC + "\n" + _RULES_DOC
 
 
-def build_prompt(question, base_url, token, now_text, hints=()):
+def build_prompt(question, base_url, token, now_text, hints=(), focus=None):
     head = "你是“微信聊天记录检索”助手。用户在网页上提了一个问题，请调用工具查出答案，并按规定格式输出结果。\n"
     head += "现在是 %s（北京时间）。\n\n" % now_text
     if hints:
         head += "## 这个用户最近问过的问题（只用于理解指代，比如“那上个月呢”）\n"
         head += "".join("- %s\n" % h for h in hints) + "\n"
-    tail = "\n## 用户的问题\n%s\n" % question
+    focus_block = ""
+    if isinstance(focus, dict) and focus.get("username"):
+        focus_block = (
+            "\n## 用户已指定要查的会话\n"
+            "- 名称：%s（username：%s）\n"
+            "如无特别说明，请直接围绕这个会话查询，不需要反问确认联系人。\n"
+            % (focus.get("name") or focus["username"], focus["username"])
+        )
+    tail = focus_block + "\n## 用户的问题\n%s\n" % question
     return head + _TOOLS_DOC.format(base=base_url, token=token) + "\n" + _RESULT_DOC + "\n" + _RULES_DOC + tail
 
 

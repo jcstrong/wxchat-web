@@ -231,9 +231,12 @@ class QueryManager:
         """交给本机的 agent（OpenClaw 或 Hermes，看 self.app.bridge 是哪个）：它只负责理解问题、调工具、给结构化结论。"""
         settings = self.app.cfg.data["agent"]
         token = self.issue_token(rec["id"])
+        focus_u = (rec.get("context") or {}).get("username")
+        focus = self.app.queries.info(focus_u) if focus_u else None
         prompt = agents.build_prompt(
             rec["text"], self.app.base_url(), token,
             ts_to_str(now_ts(), "%Y-%m-%d %H:%M（星期%a）"), self.hints(exclude=rec["id"]),
+            focus=focus,
         )
         out = self.app.bridge.run(prompt, timeout=_int(settings.get("timeout")) or 600)
         if not out.get("ok"):

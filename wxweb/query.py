@@ -29,6 +29,27 @@ _MAX_IMAGE_BYTES = 50 * 1024 * 1024
 _MAX_LIMIT = 200
 _MAX_INT = 2 ** 63 - 1  # SQLite 的整数是 64 位；超出范围的值绑定时会抛 OverflowError
 _ME = {"username": "", "name": "我", "remark": "", "nickname": "我", "alias": "", "is_me": True, "is_group": False, "kind": "me"}
+_BUILTIN_NAMES = {
+    "filehelper": "文件传输助手",
+    "weixin": "微信团队",
+    "notifymessage": "服务通知",
+    "fmessage": "朋友推荐消息",
+    "medianote": "语音记事本",
+    "qmessage": "QQ 离线消息",
+    "floatbottle": "漂流瓶",
+}
+_HIDDEN_SESSIONS = frozenset((
+    "brandsessionholder",
+    "brandservicesessionholder",
+    "officialaccounts",
+    "notification_messages",
+    "opencustomerservicemsg",
+))
+
+
+def _is_holder_session(username):
+    u = (username or "").strip().lower()
+    return u in _HIDDEN_SESSIONS or u.endswith("sessionholder")
 
 
 def _like(q):
@@ -61,6 +82,7 @@ class Queries:
         self._md5_user = None
         self._stats = {}
         self._hardlink_meta = None
+        self._video_hardlink_meta = None
         self._dir2id = None
         self._dir2id_gen = None
         self._v2_keys_cache = None
@@ -171,7 +193,7 @@ class Queries:
         is_official = "@gh_" in username or username.startswith("gh_")
         return {
             "username": username,
-            "name": c.get("remark") or c.get("nickname") or c.get("alias") or username,
+            "name": c.get("remark") or c.get("nickname") or c.get("alias") or _BUILTIN_NAMES.get(username.lower()) or username,
             "remark": c.get("remark", ""), "nickname": c.get("nickname", ""), "alias": c.get("alias", ""),
             "is_me": False, "is_group": is_group,
             "kind": "group" if is_group else ("official" if is_official else ("friend" if c else "other")),
@@ -183,14 +205,23 @@ class Queries:
             "SELECT username, summary, last_timestamp, sort_timestamp, unread_count, is_hidden FROM SessionTable",
         )
 
-    def conversations(self, q=None, limit=100, offset=0):
-        """会话列表（按最近消息时间倒序）。q 按备注/昵称/微信号过滤。"""
+    def conversations(self, q=None, limit=100, offset=0, kind=None):
+        """会话列表（按最近消息时间倒序）。q 按备注/昵称/微信号过滤；kind 可选 chat/friend/group/official（chat 排除公众号）。"""
         ql = (q or "").strip().lower()
+        kl = (kind or "").strip().lower()
         items = []
         for username, summary, last, sort_ts, unread, hidden in self.sessions():
-            if not username:
+            if not username or _is_holder_session(username):
                 continue
             info = self.info(username)
+            if kl == "chat" and info["kind"] == "official":
+                continue
+            if kl == "friend" and info["kind"] not in ("friend", "other", "me"):
+                continue
+            if kl == "group" and info["kind"] != "group":
+                continue
+            if kl == "official" and info["kind"] != "official":
+                continue
             if ql:
                 hay = " ".join((info["name"], info["nickname"], info["alias"], username)).lower()
                 if ql not in hay:
@@ -200,7 +231,8 @@ class Queries:
         items.sort(key=lambda x: -x["last_ts"])
         offset = max(0, int(offset or 0))
         limit = max(1, min(int(limit or 100), _MAX_LIMIT * 5))
-        return {"items": items[offset: offset + limit], "total": len(items), "offset": offset}
+        page = items[offset: offset + limit]
+        return {"items": page, "total": len(items), "offset": offset, "has_more": offset + len(page) < len(items)}
 
     def contact_search(self, q, limit=20):
         """按备注 / 昵称 / 微信号找联系人，用于自然语言提问时消歧。"""
@@ -263,6 +295,7 @@ class Queries:
             self._md5_user = None
             self._stats = {}
             self._hardlink_meta = None
+            self._video_hardlink_meta = None
             self._dir2id = None
             self._dir2id_gen = None
             self._v2_keys_cache = None
@@ -370,6 +403,13 @@ class Queries:
             msg["image"] = {
                 "url": "/api/image?username=%s&id=%s" % (u_q, id_q),
                 "thumb": "/api/image?username=%s&id=%s&thumb=1" % (u_q, id_q),
+            }
+        elif msg.get("type") == "video" and split_type(local_type)[0] == 43 and conv.get("username"):
+            u_q = urllib.parse.quote(conv["username"], safe="")
+            id_q = urllib.parse.quote(msg["id"], safe="")
+            msg["video"] = {
+                "url": "/api/video?username=%s&id=%s" % (u_q, id_q),
+                "thumb": "/api/video?username=%s&id=%s&thumb=1" % (u_q, id_q),
             }
         return msg
 
@@ -587,8 +627,8 @@ class Queries:
                 out.append((s1, s2, str(fname)))
         return out
 
-    def image(self, username, msg_id, thumb=False):
-        """定位并解密一条图片消息对应的本地图片，返回 (bytes, mime) 或 None。"""
+    def image(self, username, msg_id, thumb=False, with_quality=False):
+        """定位并解密一条图片消息对应的本地图片，返回 (bytes, mime) 或 None；with_quality=True 时返回 (bytes, mime, quality)。"""
         if not username or not msg_id or ":" not in msg_id:
             return None
         rel, lid_s = msg_id.rsplit(":", 1)
@@ -619,20 +659,142 @@ class Queries:
         refs = media.extract_image_refs(xml, packed_info)
         md5s = [r for r in refs if _HEX32_RE.match(r)]
         hardlink_rows = self._hardlink_lookup(md5s)
-        path = media.find_image_file(media_dir, username, create_time, refs, thumb=thumb, hardlink_rows=hardlink_rows)
-        if not path:
-            return None
-        try:
-            if os.path.getsize(path) > _MAX_IMAGE_BYTES:
-                return None
-            with open(path, "rb") as f:
-                raw = f.read(_MAX_IMAGE_BYTES + 1)
-            if len(raw) > _MAX_IMAGE_BYTES:
-                return None
-        except OSError:
+        candidates = media.iter_image_candidates(media_dir, username, create_time, refs, thumb=thumb, hardlink_rows=hardlink_rows)
+        if not candidates:
             return None
         v2_keys, xor_keys = self._v2_keys()
-        return media.decrypt_dat(raw, aes=self.engine.aes_cipher(), v2_keys=v2_keys, xor_keys=xor_keys)
+        aes = self.engine.aes_cipher()
+        for path in candidates:
+            try:
+                if os.path.getsize(path) > _MAX_IMAGE_BYTES:
+                    continue
+                with open(path, "rb") as f:
+                    raw = f.read(_MAX_IMAGE_BYTES + 1)
+                if len(raw) > _MAX_IMAGE_BYTES:
+                    continue
+            except OSError:
+                continue
+            got = media.decrypt_dat(raw, aes=aes, v2_keys=v2_keys, xor_keys=xor_keys)
+            if got:
+                if with_quality:
+                    return got[0], got[1], media.image_quality_for_path(path)
+                return got
+        return None
+
+    def _video_hardlink_lookup(self, md5s):
+        if not md5s:
+            return []
+        rel = "hardlink/hardlink.db"
+        try:
+            self.engine.get_db(rel)
+            gen = self.engine.generation(rel)
+        except EngineError:
+            return []
+        try:
+            with self._lock:
+                meta = self._video_hardlink_meta
+                if meta is None or meta[0] != gen:
+                    rows = self._run(rel, "SELECT name FROM sqlite_master WHERE type='table'")
+                    names = {r[0] for r in rows}
+                    tbl = "video_hardlink_info_v4" if "video_hardlink_info_v4" in names else ("video_hardlink_info_v3" if "video_hardlink_info_v3" in names else None)
+                    info = None
+                    if tbl:
+                        cols = [r[1] for r in self._run(rel, 'PRAGMA table_info("%s")' % tbl)]
+                        md5_col = "md5" if "md5" in cols else ("md5_hash" if "md5_hash" in cols else None)
+                        if md5_col and "dir1" in cols and "dir2" in cols and "file_name" in cols:
+                            dir_tbl = "dir2id" if "dir2id" in names else None
+                            dir_col = None
+                            if dir_tbl:
+                                dcols = [r[1] for r in self._run(rel, 'PRAGMA table_info("%s")' % dir_tbl)]
+                                dir_col = "username" if "username" in dcols else (dcols[1] if len(dcols) > 1 else (dcols[0] if dcols else None))
+                            info = (tbl, md5_col, "dir1", "dir2", "file_name", dir_tbl, dir_col)
+                    meta = (gen, info)
+                    self._video_hardlink_meta = meta
+                info = meta[1]
+                if not info:
+                    return []
+                tbl, md5_col, dir1_col, dir2_col, fname_col, dir_tbl, dir_col = info
+                if dir_tbl and dir_col and (self._dir2id is None or self._dir2id_gen != gen):
+                    drows = self._run(rel, 'SELECT rowid, "%s" FROM "%s"' % (dir_col, dir_tbl))
+                    self._dir2id = {int(rid): str(val or "") for rid, val in drows}
+                    self._dir2id_gen = gen
+                d2i = self._dir2id or {}
+                norm = sorted({m.lower() for m in md5s if m})
+                if not norm:
+                    return []
+                ph = ",".join("?" * len(norm))
+                found = self._run(
+                    rel,
+                    'SELECT "%s", "%s", "%s" FROM "%s" WHERE lower("%s") IN (%s)' % (dir1_col, dir2_col, fname_col, tbl, md5_col, ph),
+                    norm,
+                )
+        except EngineError:
+            return []
+        out = []
+        for d1, d2, fname in found:
+            s1 = d2i.get(int(d1), str(d1 or "")) if isinstance(d1, int) else str(d1 or "")
+            s2 = d2i.get(int(d2), str(d2 or "")) if isinstance(d2, int) else str(d2 or "")
+            if s1 and fname:
+                out.append((s1, s2, str(fname)))
+        return out
+
+    def video(self, username, msg_id, thumb=False):
+        """定位一条视频消息对应的本地视频文件或封面。
+        thumb=True 返回 (bytes, mime)；thumb=False 返回 (path, size, mime)；找不到返回 None。
+        """
+        if not username or not msg_id or ":" not in msg_id:
+            return None
+        rel, lid_s = msg_id.rsplit(":", 1)
+        if rel not in self.shards_for(username):
+            return None
+        try:
+            lid = _sq(lid_s)
+        except (TypeError, ValueError, EngineError):
+            return None
+        table = table_name(username)
+        try:
+            rows = self._run(
+                rel,
+                'SELECT local_type, create_time, message_content, WCDB_CT_message_content, packed_info_data FROM "%s" WHERE local_id = ? LIMIT 1' % table,
+                (lid,),
+            )
+        except EngineError:
+            return None
+        if not rows:
+            return None
+        local_type, create_time, content, ct, packed_info = rows[0]
+        if split_type(local_type)[0] != 43:
+            return None
+        media_dir = self.engine.media_dir()
+        if not media_dir:
+            return None
+        xml = self.engine.decoder(rel).text(content, ct)
+        refs = media.extract_video_refs(xml, packed_info)
+        md5s = [r for r in refs if _HEX32_RE.match(r)]
+        hardlink_rows = self._video_hardlink_lookup(md5s)
+        path = media.find_video_file(media_dir, create_time, refs, thumb=thumb, hardlink_rows=hardlink_rows)
+        if not path:
+            return None
+        if thumb:
+            try:
+                if os.path.getsize(path) > _MAX_IMAGE_BYTES:
+                    return None
+                with open(path, "rb") as f:
+                    raw = f.read(_MAX_IMAGE_BYTES + 1)
+                if len(raw) > _MAX_IMAGE_BYTES:
+                    return None
+            except OSError:
+                return None
+            v2_keys, xor_keys = self._v2_keys()
+            return media.decrypt_dat(raw, aes=self.engine.aes_cipher(), v2_keys=v2_keys, xor_keys=xor_keys)
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return None
+        if size <= 0:
+            return None
+        mime = "video/quicktime" if path.lower().endswith(".mov") else "video/mp4"
+        return path, size, mime
 
     def avatar(self, username):
         """从头像库取头像，返回 (bytes, mime) 或 None。"""

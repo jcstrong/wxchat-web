@@ -2,22 +2,28 @@
 import { $, $$, esc, ic, el, toast, shortTime, clockOf, pad, debounce } from './util.js';
 import { api, qs, friendly, setUnauthorizedHandler } from './api.js';
 import { resultCard, workingCard } from './cards.js';
-import { avatarHtml } from './bubbles.js';
+import { avatarHtml, isLightboxOpen, closeLightbox } from './bubbles.js';
 import { ChatView } from './chatview.js';
 import { showSetup, showLogin, showOffline } from './gate.js';
 import { openSettings, closeSettings, isSettingsOpen } from './settings.js';
 
 const st = {
-  status: null, engine: null, all: [], convs: [], convTotal: 0, convQ: '', me: '', agentMode: 'off',
+  status: null, engine: null, all: [], convs: [], convTotal: 0, convQ: '', convKind: '', convOffset: 0, convHasMore: false, convLoading: false,
+  me: '', agentMode: 'off',
   queries: [], byId: new Map(), childOf: new Map(), running: new Set(), view: 'ask', demoGate: false, hold: false,
+  histCollapsed: false, histExpanded: false, activeQid: '', scope: null,
   pin: null, pinScroll: 0,   // 要保持位置不变的那一问（刚出结果的、或正在处理的）
 };
+const CONV_PAGE = 120;
+const HIST_COLLAPSED_KEY = 'wxweb_hist_collapsed';
 const TYPE_ICON = { answer: 'clock', messages: 'chat', files: 'doc', choice: 'user', empty: 'search', error: 'warn', need_agent: 'bot' };
 let chat = null;
 let io = null;
 
 const ssGet = () => { try { return sessionStorage.getItem('wxweb_gate'); } catch (e) { return null; } };
 const ssSet = v => { try { sessionStorage.setItem('wxweb_gate', v); } catch (e) { /* 隐私模式下可能不可用，不影响使用 */ } };
+const lsGet = k => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* 隐私模式下可能不可用 */ } };
 
 init();
 
@@ -53,12 +59,13 @@ async function enterApp() {
   $('#app').hidden = false;
   try { st.status = await api.get('/api/status'); } catch (e) { /* 沿用已有的状态 */ }
   st.agentMode = st.status.agent_mode || 'off';
+  st.histCollapsed = lsGet(HIST_COLLAPSED_KEY) === '1';
   const demo = !!st.status.demo;
   $('#brand-sub').textContent = demo ? '演示模式 · 虚构数据' : '只在本机处理';
-  $('#ta').placeholder = st.agentMode === 'off'
-    ? '用一句话描述要查的聊天，例如：我和某人最早一次聊天是什么时候'
-    : '想查什么直接问，例如：总结一下我最近一周和某人聊了什么';
+  $('#nav-ask-sub').textContent = st.agentMode === 'off' ? '本机检索' : 'Agent';
+  updatePlaceholder();
   setHint();
+  syncHistToggle();
   $('#thread-in').innerHTML = '<div class="card lazy"><span class="spin sm"></span>正在读取…</div>';
   await Promise.all([loadEngine(), loadConversations()]);
   if ($('#app').hidden) return;
@@ -92,17 +99,71 @@ function indexBuilding() {
   return !!idx.building;
 }
 
-async function loadConversations() {
-  try {
-    const r = await api.get('/api/conversations' + qs({ q: st.convQ || undefined, limit: 300 }));
-    st.convs = (r && r.items) || [];
-    st.convTotal = (r && r.total) || st.convs.length;
-  } catch (e) {
-    if (e.status === 401) return;
-    st.convs = [];
-    st.convTotal = 0;
+function updatePlaceholder() {
+  const ta = $('#ta');
+  if (!ta) return;
+  if (st.scope) {
+    ta.placeholder = st.agentMode === 'off'
+      ? `问关于「${st.scope.name}」的聊天，例如：最早一次聊天、发过的文件`
+      : `问关于「${st.scope.name}」的任何问题，例如：总结最近一周聊了什么`;
+  } else {
+    ta.placeholder = st.agentMode === 'off'
+      ? '用一句话描述要查的聊天，例如：我和某人最早一次聊天是什么时候'
+      : '想查什么直接问，例如：总结一下我最近一周和某人聊了什么';
   }
-  if (!st.convQ) {
+}
+
+function setScope(info) {
+  st.scope = info && info.username ? { username: info.username, name: info.name || info.username } : null;
+  const bar = $('#scope-bar');
+  if (bar) {
+    if (st.scope) {
+      bar.hidden = false;
+      bar.innerHTML = `<span class="scope-chip">${ic('user')}<span>针对会话：<b>${esc(st.scope.name)}</b></span><button class="scope-x" id="scope-clear" type="button" aria-label="取消限定">${ic('x')}</button></span>`;
+      const x = $('#scope-clear');
+      if (x) x.addEventListener('click', () => setScope(null));
+    } else {
+      bar.hidden = true;
+      bar.innerHTML = '';
+    }
+  }
+  updatePlaceholder();
+  renderExamples();
+}
+
+function syncHistToggle() {
+  const wrap = $('#hist-wrap'), btn = $('#hist-toggle'), box = $('#hist');
+  if (!wrap || !btn || !box) return;
+  wrap.hidden = !!st.convQ;
+  wrap.classList.toggle('collapsed', st.histCollapsed);
+  btn.setAttribute('aria-expanded', st.histCollapsed ? 'false' : 'true');
+  box.hidden = st.histCollapsed;
+}
+
+async function loadConversations(opts) {
+  const append = !!(opts && opts.append);
+  if (append && (st.convLoading || !st.convHasMore)) return;
+  st.convLoading = true;
+  const offset = append ? st.convOffset : 0;
+  try {
+    const r = await api.get('/api/conversations' + qs({
+      q: st.convQ || undefined,
+      kind: st.convKind || 'chat',
+      limit: CONV_PAGE,
+      offset: offset || undefined,
+    }));
+    const items = (r && r.items) || [];
+    st.convs = append ? st.convs.concat(items) : items;
+    st.convTotal = (r && r.total) || st.convs.length;
+    st.convOffset = offset + items.length;
+    st.convHasMore = Boolean(r && r.has_more);
+  } catch (e) {
+    if (e.status === 401) { st.convLoading = false; return; }
+    if (!append) { st.convs = []; st.convTotal = 0; st.convOffset = 0; st.convHasMore = false; }
+  } finally {
+    st.convLoading = false;
+  }
+  if (!st.convQ && !st.convKind && !append) {
     st.all = st.convs;
     const me = st.convs.find(c => c.is_me);
     if (me) st.me = me.username;
@@ -112,20 +173,28 @@ async function loadConversations() {
 
 function searchConvs(q) {
   st.convQ = q;
-  loadConversations();
+  syncHistToggle();
+  const clr = $('#conv-q-clear'), kbd = $('#conv-q-kbd');
+  if (clr) clr.hidden = !q;
+  if (kbd) kbd.hidden = !!q;
+  loadConversations({ append: false });
 }
 
 function renderConvs() {
-  const box = $('#convs');
+  const box = $('#convs'), more = $('#conv-more');
   $('#conv-count').textContent = st.convTotal ? String(st.convTotal) : '';
+  if (more) more.hidden = !st.convHasMore;
   if (!st.convs.length) {
-    box.innerHTML = `<div class="side-empty">${st.convQ ? '没有匹配的联系人或群聊' : (st.engine && st.engine.error ? '数据源有问题，请到设置里检查' : (indexBuilding() ? '正在读取聊天记录…' : '还没有读到聊天记录'))}</div>`;
+    const emptyText = st.convQ ? '没有匹配的联系人或群聊'
+      : st.convKind ? '这个分类下没有会话'
+      : (st.engine && st.engine.error ? '数据源有问题，请到设置里检查' : (indexBuilding() ? '正在读取聊天记录…' : '还没有读到聊天记录'));
+    box.innerHTML = `<div class="side-empty">${emptyText}</div>`;
     return;
   }
   box.innerHTML = st.convs.map(c => {
     const on = st.view === 'chat' && chat && chat.username === c.username;
     const badge = c.is_group ? '<span class="c-badge">群聊</span>' : c.kind === 'official' ? '<span class="c-badge">公众号</span>' : c.is_me ? '<span class="c-badge">我</span>' : '';
-    return `<button class="conv${on ? ' on' : ''}" data-u="${esc(c.username)}">${avatarHtml(c.username, c.name)}` +
+    return `<button class="conv${on ? ' on' : ''}" type="button" data-u="${esc(c.username)}">${avatarHtml(c.username, c.name)}` +
       `<span class="c-main"><span class="c-name"><span class="nm">${esc(c.name || c.username)}</span>${badge}</span><span class="c-sum">${esc(c.summary || '')}</span></span>` +
       `<span class="c-time">${esc(shortTime(c.last_ts))}</span></button>`;
   }).join('');
@@ -152,23 +221,41 @@ async function loadHistory() {
 
 function histMeta(r) {
   if (r.status === 'working') return '处理中…';
-  const by = r.by === 'openclaw' || r.by === 'hermes' || r.by === 'poll' ? 'agent · ' : '';
-  if (r.type === 'choice') return st.childOf.has(r.id) ? '已选择' : by + '等你选择';
-  if (r.type === 'error' || r.type === 'need_agent') return by + (r.type === 'error' ? '没成功' : '需要 agent');
+  if (r.type === 'choice') return st.childOf.has(r.id) ? '已选择' : '等你选择';
+  if (r.type === 'error' || r.type === 'need_agent') return r.type === 'error' ? '没成功' : '需要 agent';
   const s = String(r.summary || '').replace(/\s+/g, ' ').trim();
-  return by + (s ? s.slice(0, 48) : clockOf(r.created_at));
+  return s ? s.slice(0, 48) : clockOf(r.created_at);
+}
+
+function histTag(r) {
+  if (r.status === 'working') return '<span class="hi-tag">处理中</span>';
+  if (r.type === 'choice' && !st.childOf.has(r.id)) return '<span class="hi-tag warn">待选</span>';
+  if (r.type === 'error' || r.type === 'need_agent') return '<span class="hi-tag err">失败</span>';
+  return '';
 }
 
 function renderHist() {
-  const box = $('#hist');
+  const box = $('#hist'), cnt = $('#hist-count');
   $('#hist-clear').hidden = !st.queries.length;
+  if (cnt) cnt.textContent = st.queries.length ? String(st.queries.length) : '';
+  syncHistToggle();
   if (!st.queries.length) {
     box.innerHTML = '<div class="side-empty">还没有提问</div>';
     return;
   }
-  box.innerHTML = st.queries.map(r => `<button class="hist-item" data-q="${esc(r.id)}">` +
-    `<span class="hi-ic">${r.status === 'working' ? '<span class="spin sm"></span>' : ic(TYPE_ICON[r.type] || 'chat')}</span>` +
-    `<span class="hi-t"><span class="hi-q">${esc(r.text)}</span><span class="hi-m">${esc(histMeta(r))}</span></span></button>`).join('');
+  const limit = st.histExpanded ? st.queries.length : 4;
+  const shown = st.queries.slice(0, limit);
+  const more = st.queries.length - shown.length;
+  box.innerHTML = shown.map(r => {
+    const meta = histMeta(r);
+    const tip = meta ? `${r.text}\n${meta}` : r.text;
+    return `<div class="hist-row">` +
+      `<button class="hist-item${st.activeQid === r.id ? ' on' : ''}" type="button" data-q="${esc(r.id)}" title="${esc(tip)}">` +
+      `<span class="hi-ic">${r.status === 'working' ? '<span class="spin sm"></span>' : ic(TYPE_ICON[r.type] || 'chat')}</span>` +
+      `<span class="hi-q">${esc(r.text)}</span>${histTag(r)}</button>` +
+      `<button class="hi-del" type="button" data-del="${esc(r.id)}" title="删除这条历史" aria-label="删除">${ic('x')}</button></div>`;
+  }).join('') +
+    (st.queries.length > 4 ? `<button class="hist-more" type="button" id="hist-more">${more > 0 ? `展开其余 ${more} 条` : '收起历史'}</button>` : '');
 }
 
 /* ------------------------------------------------------------ 问答 */
@@ -260,6 +347,22 @@ function hero() {
 }
 
 function exampleList() {
+  if (st.scope) {
+    const n = st.scope.name;
+    return st.agentMode === 'off'
+      ? [
+        `我和${n}最早一次聊天是什么时候`,
+        `我和${n}一共聊了多少条`,
+        `${n}发过的文件`,
+        `最近一个月和${n}的聊天记录`,
+      ]
+      : [
+        `总结一下我最近一周和${n}聊了什么`,
+        `我和${n}最早一次聊天是什么时候`,
+        `${n}最近发过什么文件或重要信息`,
+        `我和${n}一共聊了多少条`,
+      ];
+  }
   const all = st.all || [];
   const clean = all.filter(c => c.kind === 'friend' && !c.is_me && !/[（(]/.test(c.name || ''));
   const a = clean[0], b = clean[1] || a;
@@ -301,7 +404,14 @@ function hooks() {
 
 function settingsHooks() {
   return {
-    onAgentChange(mode) { st.agentMode = mode; renderPills(); renderExamples(); setHint(); },
+    onAgentChange(mode) {
+      st.agentMode = mode;
+      $('#nav-ask-sub').textContent = mode === 'off' ? '本机检索' : 'Agent';
+      updatePlaceholder();
+      renderPills();
+      renderExamples();
+      setHint();
+    },
     onEngineChanged() { loadEngine().then(renderPills); loadConversations(); },
     onDataChanged() { loadConversations(); },
     onLogout() { toLogin(); },
@@ -327,7 +437,8 @@ async function ask(text) {
   }
   let rec;
   try {
-    rec = await api.post('/api/queries', { text });
+    const payload = st.scope ? { text, context: { username: st.scope.username } } : { text };
+    rec = await api.post('/api/queries', payload);
   } catch (e) {
     wk.stop();
     const turn = el('div', 'turn', `<div class="q-row"><div class="q">${esc(text)}</div></div><div class="slot"></div>`);
@@ -380,13 +491,12 @@ async function runQuery(qid, turn, o) {
     return rec;
   } catch (e) {
     if (!document.body.contains(slot)) return null;
+    const known = st.byId.get(qid) || {};
     keepPin(() => {
       if (wk) { wk.stop(); wk.el.remove(); }
       slot.innerHTML = '';
       slot.appendChild(resultCard({ id: qid, text: o.text || known.text || '', result: { type: 'error', title: '没拿到结果', detail: friendly(e), code: e.code } }, hooks()));
     });
-    return null;
-    const known = st.byId.get(qid) || {};
     return null;
   } finally {
     st.running.delete(qid);
@@ -422,6 +532,8 @@ function onChose(state, next, label) {
 
 async function gotoQuery(id) {
   const rec = st.byId.get(id);
+  st.activeQid = id;
+  renderHist();
   switchView('ask');
   closeNav();
   let turn = document.getElementById('turn-' + id);
@@ -439,6 +551,19 @@ async function gotoQuery(id) {
     void card.offsetWidth;
     card.classList.add('flash');
   }
+}
+
+async function deleteQuery(id) {
+  try {
+    await api.del('/api/queries/' + id);
+    st.queries = st.queries.filter(r => r.id !== id);
+    st.byId.delete(id);
+    if (st.activeQid === id) st.activeQid = '';
+    const turn = document.getElementById('turn-' + id);
+    if (turn) turn.remove();
+    if (!st.queries.length) renderThread();
+    renderHist();
+  } catch (e) { toast(friendly(e)); }
 }
 
 // 把较早的一条问答插到线程里正确的位置
@@ -467,10 +592,12 @@ function closeNav() { $('#app').classList.remove('nav-open'); }
 
 function switchView(v) {
   st.view = v;
+  $('#app').classList.toggle('in-chat', v === 'chat');
   $('#view-ask').hidden = v !== 'ask';
   $('#view-chat').hidden = v !== 'chat';
   $('#back').hidden = v !== 'chat';
-  $('#t-title').textContent = v === 'ask' ? '问答' : ($('#t-title').dataset.chat || '聊天记录');
+  $('#nav-ask').classList.toggle('on', v === 'ask');
+  $('#t-title').textContent = v === 'ask' ? 'AI 问答' : ($('#t-title').dataset.chat || '聊天记录');
   $$('.conv').forEach(b => b.classList.toggle('on', v === 'chat' && chat && b.dataset.u === chat.username));
 }
 
@@ -482,6 +609,11 @@ function openChat(username, opts) {
       me: () => st.me,
       openSettings: sec => openSettings(settingsHooks(), sec),
       onTitle: name => { $('#t-title').dataset.chat = name; if (st.view === 'chat') $('#t-title').textContent = name; },
+      askInChat: info => {
+        setScope(info);
+        switchView('ask');
+        setTimeout(() => { const ta = $('#ta'); if (ta) ta.focus(); }, 30);
+      },
     });
   }
   chat.open(username, opts || {});
@@ -512,11 +644,47 @@ function bind() {
   $('#menu').addEventListener('click', () => $('#app').classList.toggle('nav-open'));
   $('#scrim').addEventListener('click', closeNav);
   $('#nav-x').addEventListener('click', closeNav);
+  $('#nav-ask').addEventListener('click', () => {
+    closeNav();
+    switchView('ask');
+    setTimeout(() => { const ta = $('#ta'); if (ta) ta.focus(); }, 30);
+  });
   $('#back').addEventListener('click', () => switchView('ask'));
   $('#gear').addEventListener('click', () => openSettings(settingsHooks()));
   $('#pills').addEventListener('click', e => { const b = e.target.closest('[data-go]'); if (b) openSettings(settingsHooks(), b.dataset.go); });
-  $('#hist').addEventListener('click', e => { const b = e.target.closest('[data-q]'); if (b) gotoQuery(b.dataset.q); });
+  $('#hist-toggle').addEventListener('click', () => {
+    st.histCollapsed = !st.histCollapsed;
+    lsSet(HIST_COLLAPSED_KEY, st.histCollapsed ? '1' : '0');
+    syncHistToggle();
+  });
+  $('#hist').addEventListener('click', e => {
+    const del = e.target.closest('[data-del]');
+    if (del) { e.stopPropagation(); return deleteQuery(del.dataset.del); }
+    const more = e.target.closest('#hist-more');
+    if (more) { st.histExpanded = !st.histExpanded; return renderHist(); }
+    const b = e.target.closest('[data-q]');
+    if (b) gotoQuery(b.dataset.q);
+  });
   $('#hist-clear').addEventListener('click', clearHistory);
+  $('#conv-tabs').addEventListener('click', e => {
+    const b = e.target.closest('[data-kind]');
+    if (!b) return;
+    const kind = b.dataset.kind || '';
+    if (kind === st.convKind) return;
+    st.convKind = kind;
+    $$('#conv-tabs .side-tab').forEach(x => {
+      const on = x === b;
+      x.classList.toggle('on', on);
+      x.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    loadConversations({ append: false });
+  });
+  $('#conv-more-btn').addEventListener('click', () => loadConversations({ append: true }));
+  $('#side-scroll').addEventListener('scroll', () => {
+    const sc = $('#side-scroll');
+    if (!st.convHasMore || st.convLoading) return;
+    if (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 180) loadConversations({ append: true });
+  }, { passive: true });
   $('#convs').addEventListener('click', e => { const b = e.target.closest('[data-u]'); if (b) openChat(b.dataset.u, {}); });
   document.addEventListener('click', e => {
     const t = e.target.closest('[data-ask]');
@@ -528,11 +696,33 @@ function bind() {
   ta.addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); ask(ta.value); }
   });
-  sq.addEventListener('input', debounce(() => searchConvs(sq.value.trim()), 250));
-  sq.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); searchConvs(sq.value.trim()); } });
+  sq.addEventListener('input', debounce(() => searchConvs(sq.value.trim()), 200));
+  sq.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      const q = sq.value.trim();
+      if (q !== st.convQ) searchConvs(q);
+      else if (q && st.convs.length) openChat(st.convs[0].username, {});
+    }
+  });
+  $('#conv-q-clear').addEventListener('click', () => {
+    sq.value = '';
+    searchConvs('');
+    sq.focus();
+  });
   document.addEventListener('keydown', e => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      if ($('#app').hidden || isSettingsOpen() || isLightboxOpen()) return;
+      e.preventDefault();
+      if (window.innerWidth <= 860) $('#app').classList.add('nav-open');
+      sq.focus();
+      sq.select();
+      return;
+    }
     if (e.key !== 'Escape') return;
-    if (isSettingsOpen()) closeSettings();
+    if (isLightboxOpen()) closeLightbox();
+    else if (isSettingsOpen()) closeSettings();
+    else if (document.activeElement === sq && sq.value) { sq.value = ''; searchConvs(''); }
     else closeNav();
   });
 }

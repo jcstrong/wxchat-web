@@ -164,7 +164,7 @@
 
 头像图片（JPEG / PNG / GIF / WebP）。没有头像返回 404。支持 `ETag` / `If-None-Match`，返回 304 表示没变。
 
-#### `GET /api/image?username=&id=&thumb=`
+#### `GET /api/image?username=&id=&thumb=&refresh=`
 
 聊天图片（JPEG / PNG / GIF / WebP / BMP）。
 
@@ -173,8 +173,11 @@
 | `username` | 必填，会话的微信内部 ID |
 | `id` | 必填，消息的 `id`（形如 `message/message_0.db:117`） |
 | `thumb` | 可选，`1` 或 `true` 时优先返回缩略图 |
+| `refresh` | 可选，`1` 或 `true` 时跳过服务端图片缓存重新查找解密 |
 
-自动定位并解密本地图片（支持明文、旧版 XOR、微信 4.x V1/V2 `.dat` 以及 `hardlink.db` 映射）。找不到或无法解密返回 404，缺少参数返回 400。支持 `ETag` / `If-None-Match`，返回 304 表示没变。
+自动定位并解密本地图片（支持明文、旧版 XOR、微信 4.x V1/V2 `.dat` 以及 `hardlink.db` 映射）。请求非缩略图时，会严格按 `_h.dat`（原图） → `.dat` 等高清文件 → `_t.dat`（缩略图）顺序跨引用与 `hardlink.db` 查找，并在首个候选解密失败时自动尝试下一个。
+
+响应头 `X-Image-Quality` 标明实际返回的清晰度：`hd`、`full` 或 `thumb`。当非缩略图请求回退到缩略图（本地尚未下载高清图）时，服务不缓存并下发 `Cache-Control: no-store`；高清图下发 `Cache-Control: private, no-cache` 并支持 `ETag` / `If-None-Match`（304）。找不到或无法解密返回 404，缺少参数返回 400。
 
 ### 问答
 

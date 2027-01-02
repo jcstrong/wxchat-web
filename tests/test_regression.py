@@ -297,7 +297,7 @@ try:
     app3.reload_engine = lambda warm=True: None
     results = []
     def do_setup(pw):
-        results.append(call(app3, "POST", "/api/setup", XR, dict(body, setup_code=app3.setup_code, password=pw)))
+        results.append(call(app3, "POST", "/api/setup", XR, dict(body, setup_code=app3.setup_code, password=pw), capture=False))
     ths = [threading.Thread(target=do_setup, args=(pw,)) for pw in ("first-pass-1", "second-pass")]
     [t.start() for t in ths]; [t.join() for t in ths]
     statuses = sorted(h.status for h in results)
@@ -1309,6 +1309,41 @@ _pb_outer = b"\x1a" + bytes([len(_pb_inner)]) + _pb_inner
 _refs = media.extract_image_refs('<msg><img md5="%s"/></msg>' % _md5_xml.upper(), _pb_outer)
 check("extract_image_refs 从 XML 和 protobuf 提取 MD5", _refs == [_md5_xml, _md5_pb], _refs)
 
+# discover_v2_keys：macOS 微信 4.x 布局（Documents/app_data/net/kvcomm 与 Documents/xwechat_files/<account>/ 并列）
+_v2_docs = os.path.join(WORK, "v2_layout", "Documents")
+_v2_acc = os.path.join(_v2_docs, "xwechat_files", "myuser_abcd")
+_v2_kv = os.path.join(_v2_docs, "app_data", "net", "kvcomm")
+os.makedirs(_v2_acc, exist_ok=True)
+os.makedirs(_v2_kv, exist_ok=True)
+open(os.path.join(_v2_kv, "key_0_anon.statistic"), "wb").close()
+open(os.path.join(_v2_kv, "key_12345678_real.statistic"), "wb").close()
+_disc_keys, _disc_xors = media.discover_v2_keys(_v2_acc)
+_want_v2_key = hashlib.md5(b"12345678myuser").hexdigest()[:16].encode("ascii")
+check("discover_v2_keys 能从 Documents/app_data 推导 V2 密钥并跳过 key_0",
+      _want_v2_key in _disc_keys and 0 not in _disc_xors and bool(_disc_xors) and _disc_xors[0] == (12345678 & 0xFF),
+      (_disc_keys, _disc_xors))
+_v2_disc_dat = _pack_vx(media.V2_MAGIC, _want_v2_key, _sample_img, 32, 12, 12345678 & 0xFF)
+check("discover_v2_keys 推导出的密钥可解密 V2 .dat",
+      media.decrypt_dat(_v2_disc_dat, aes=_aes, v2_keys=_disc_keys, xor_keys=_disc_xors) == (_sample_img, "image/png"))
+
+# WXGF 容器提取与 V2 解密后转码
+_fake_hevc = b"\x00\x00\x00\x01\x40\x01\x0c\x01\xff\xffHEVCBODY"
+_fake_wxgf = b"wxgf" + b"\x00" * 16 + struct.pack(">I", len(_fake_hevc)) + _fake_hevc + b"\x00" * 24
+check("extract_wxgf_hevc 按长度前缀提取 Annex-B HEVC 码流",
+      media.extract_wxgf_hevc(_fake_wxgf) == _fake_hevc)
+_v2_wxgf_dat = _pack_vx(media.V2_MAGIC, _want_v2_key, _fake_wxgf, 32, 12, 0x74)
+_orig_decode_wxgf = media.decode_wxgf
+try:
+    def _stub_decode_wxgf(buf, ffmpeg_bin=None):
+        if media.extract_wxgf_hevc(buf) == _fake_hevc:
+            return (_sample_img, "image/png")
+        return None
+    media.decode_wxgf = _stub_decode_wxgf
+    check("decrypt_dat 支持 V2 容器内封装的 WXGF 原图",
+          media.decrypt_dat(_v2_wxgf_dat, aes=_aes, v2_keys=_disc_keys, xor_keys=(0x74,)) == (_sample_img, "image/png"))
+finally:
+    media.decode_wxgf = _orig_decode_wxgf
+
 # hardlink/hardlink.db 解析
 _hl_dir = os.path.join(WORK, "hl_test")
 _hl_db_dir = os.path.join(_hl_dir, "hardlink")
@@ -1381,6 +1416,280 @@ _unauth_app = types.SimpleNamespace(
 )
 _h_401 = call(_unauth_app, "GET", _img_msg["image"]["url"])
 check("/api/image 未登录 → 401", _h_401.status == 401, _h_401.status)
+
+# 清晰度优先级：策略 1 只有 _t.dat 而 hardlink 有 .dat / _h.dat 时，非缩略图必须返回高清文件
+_prio_dir = os.path.join(WORK, "img_prio")
+_prio_user = "prio_user_1"
+_prio_ts = 1737000000  # 2025-01
+_prio_hash = hashlib.md5(_prio_user.encode("utf-8")).hexdigest()
+_prio_s1 = os.path.join(_prio_dir, "msg", "attach", _prio_hash, "2025-01", "Img")
+_prio_hl_dir = os.path.join(_prio_dir, "msg", "attach", "otherhash", "2025-01", "Img")
+os.makedirs(_prio_s1, exist_ok=True)
+os.makedirs(_prio_hl_dir, exist_ok=True)
+_prio_md5 = "1234567890abcdef1234567890abcdef"
+_small_img = demo._sample_png((10, 20, 30), (40, 50, 60), (70, 80, 90), width=8, height=6)
+_large_img = demo._sample_png((10, 20, 30), (40, 50, 60), (70, 80, 90), width=48, height=36)
+with open(os.path.join(_prio_s1, _prio_md5 + "_t.dat"), "wb") as _f:
+    _f.write(_small_img)
+with open(os.path.join(_prio_hl_dir, "hl_full.dat"), "wb") as _f:
+    _f.write(_large_img)
+_prio_hl_rows = [("otherhash", "2025-01", "hl_full.dat")]
+_prio_hit = media.find_image_file(_prio_dir, _prio_user, _prio_ts, [_prio_md5], thumb=False, hardlink_rows=_prio_hl_rows)
+check("find_image_file 非缩略图跨 hardlink 优先返回 .dat 而非策略1的 _t.dat",
+      _prio_hit and _prio_hit.endswith("hl_full.dat") and media.image_quality_for_path(_prio_hit) == "full",
+      _prio_hit)
+_prio_cands = media.iter_image_candidates(_prio_dir, _prio_user, _prio_ts, [_prio_md5], thumb=False, hardlink_rows=_prio_hl_rows)
+check("iter_image_candidates 把 _t.dat 排在高清文件之后",
+      len(_prio_cands) == 2 and _prio_cands[0].endswith("hl_full.dat") and _prio_cands[1].endswith(_prio_md5 + "_t.dat"),
+      _prio_cands)
+
+# Queries.image 候选回退：_h.dat 损坏时自动跳过并解密 .dat，返回 quality='full'
+_fb_dir = os.path.join(WORK, "img_fb")
+_fb_db = os.path.join(_fb_dir, "message", "message_0.db")
+os.makedirs(os.path.dirname(_fb_db), exist_ok=True)
+_fb_user = "fb_user_1"
+_fb_tbl = table_name(_fb_user)
+_fb_md5 = "abcdefabcdefabcdefabcdefabcdef01"
+_fb_img_dir = os.path.join(_fb_dir, "msg", "attach", hashlib.md5(_fb_user.encode("utf-8")).hexdigest(), "2025-01", "Img")
+os.makedirs(_fb_img_dir, exist_ok=True)
+with open(os.path.join(_fb_img_dir, _fb_md5 + "_h.dat"), "wb") as _f:
+    _f.write(b"corrupt-not-an-image")
+with open(os.path.join(_fb_img_dir, _fb_md5 + ".dat"), "wb") as _f:
+    _f.write(_large_img)
+_fb_conn = sqlite3.connect(_fb_db)
+_fb_conn.executescript(
+    'CREATE TABLE "%s" (local_id INTEGER PRIMARY KEY, local_type INTEGER, create_time INTEGER, message_content TEXT, WCDB_CT_message_content INTEGER, packed_info_data BLOB);'
+    % _fb_tbl
+)
+_fb_conn.execute(
+    'INSERT INTO "%s" VALUES (1, 3, ?, ?, 0, ?)' % _fb_tbl,
+    (_prio_ts, '<msg><img md5="%s"/></msg>' % _fb_md5, b""),
+)
+_fb_conn.commit()
+_fb_conn.close()
+
+
+class _FbEngine(engine.BaseEngine):
+    my_username = "me"
+
+    def get_db(self, rel):
+        p = os.path.join(_fb_dir, rel)
+        if not os.path.isfile(p):
+            raise EngineError("missing_db", rel)
+        return p
+
+    def message_shards(self):
+        return ["message/message_0.db"]
+
+    def tables(self, rel):
+        return {_fb_tbl} if rel == "message/message_0.db" else set()
+
+    def media_dir(self):
+        return _fb_dir
+
+    def aes_cipher(self):
+        return _aes
+
+
+_fb_q = query.Queries(_FbEngine())
+_fb_got = _fb_q.image(_fb_user, "message/message_0.db:1", thumb=False, with_quality=True)
+check("Queries.image 跳过损坏的 _h.dat 并成功返回 .dat (quality=full)",
+      _fb_got == (_large_img, "image/png", "full"),
+      None if not _fb_got else (len(_fb_got[0]), _fb_got[1], _fb_got[2]))
+check("Queries.image 默认保持 2 元组返回",
+      _fb_q.image(_fb_user, "message/message_0.db:1", thumb=False) == (_large_img, "image/png"))
+
+# /api/image 响应头与缓存策略：full/no-cache/304、thumb 回退不缓存/no-store、升级后立即可得高清、refresh=1 绕过缓存
+_hc_dir = os.path.join(WORK, "img_hc")
+_hc_db = os.path.join(_hc_dir, "message", "message_0.db")
+os.makedirs(os.path.dirname(_hc_db), exist_ok=True)
+_hc_user = "hc_user_1"
+_hc_tbl = table_name(_hc_user)
+_hc_md5 = "223344556677889900aabbccddeeff00"
+_hc_img_dir = os.path.join(_hc_dir, "msg", "attach", hashlib.md5(_hc_user.encode("utf-8")).hexdigest(), "2025-01", "Img")
+os.makedirs(_hc_img_dir, exist_ok=True)
+with open(os.path.join(_hc_img_dir, _hc_md5 + "_t.dat"), "wb") as _f:
+    _f.write(_small_img)
+_hc_conn = sqlite3.connect(_hc_db)
+_hc_conn.executescript(
+    'CREATE TABLE "%s" (local_id INTEGER PRIMARY KEY, local_type INTEGER, create_time INTEGER, message_content TEXT, WCDB_CT_message_content INTEGER, packed_info_data BLOB);'
+    % _hc_tbl
+)
+_hc_conn.execute(
+    'INSERT INTO "%s" VALUES (1, 3, ?, ?, 0, ?)' % _hc_tbl,
+    (_prio_ts, '<msg><img md5="%s"/></msg>' % _hc_md5, b""),
+)
+_hc_conn.commit()
+_hc_conn.close()
+
+
+class _HcEngine(engine.BaseEngine):
+    my_username = "me"
+
+    def get_db(self, rel):
+        p = os.path.join(_hc_dir, rel)
+        if not os.path.isfile(p):
+            raise EngineError("missing_db", rel)
+        return p
+
+    def message_shards(self):
+        return ["message/message_0.db"]
+
+    def tables(self, rel):
+        return {_hc_tbl} if rel == "message/message_0.db" else set()
+
+    def media_dir(self):
+        return _hc_dir
+
+    def aes_cipher(self):
+        return _aes
+
+
+_hc_app = types.SimpleNamespace(
+    demo=True, demo_gate=False, cfg=types.SimpleNamespace(data={}), quiet=True,
+    queries=query.Queries(_HcEngine()), is_authenticated=lambda cookie: True,
+)
+_hc_url = "/api/image?username=%s&id=%s" % (urllib.parse.quote(_hc_user), urllib.parse.quote("message/message_0.db:1"))
+_hc_r1 = call(_hc_app, "GET", _hc_url)
+check("/api/image 仅缩略图回退 → X-Image-Quality: thumb + Cache-Control: no-store",
+      _hc_r1.status == 200 and _hc_r1.header("X-Image-Quality") == "thumb" and _hc_r1.header("Cache-Control") == "no-store" and _hc_r1.wfile.getvalue() == _small_img,
+      (_hc_r1.status, _hc_r1.header("X-Image-Quality"), _hc_r1.header("Cache-Control")))
+_hc_r1_inm = call(_hc_app, "GET", _hc_url, headers={"If-None-Match": _hc_r1.header("ETag")})
+check("/api/image 缩略图回退忽略 If-None-Match 仍返回 200",
+      _hc_r1_inm.status == 200 and _hc_r1_inm.header("X-Image-Quality") == "thumb",
+      (_hc_r1_inm.status, _hc_r1_inm.header("X-Image-Quality")))
+with open(os.path.join(_hc_img_dir, _hc_md5 + ".dat"), "wb") as _f:
+    _f.write(_large_img)
+_hc_r2 = call(_hc_app, "GET", _hc_url)
+check("/api/image 高清文件补齐后下次请求立即返回 full 且无陈旧缓存",
+      _hc_r2.status == 200 and _hc_r2.header("X-Image-Quality") == "full" and _hc_r2.header("Cache-Control") == "private, no-cache" and _hc_r2.wfile.getvalue() == _large_img,
+      (_hc_r2.status, _hc_r2.header("X-Image-Quality"), _hc_r2.header("Cache-Control"), len(_hc_r2.wfile.getvalue())))
+_hc_r2_304 = call(_hc_app, "GET", _hc_url, headers={"If-None-Match": _hc_r2.header("ETag")})
+check("/api/image 高清图支持 ETag/304 并带 X-Image-Quality",
+      _hc_r2_304.status == 304 and _hc_r2_304.header("X-Image-Quality") == "full",
+      (_hc_r2_304.status, _hc_r2_304.header("X-Image-Quality")))
+_ref_calls = {"n": 0}
+_orig_hc_img = _hc_app.queries.image
+
+
+def _counted_hc_img(u, mid, thumb=False, with_quality=False):
+    _ref_calls["n"] += 1
+    return _orig_hc_img(u, mid, thumb=thumb, with_quality=with_quality)
+
+
+_hc_app.queries.image = _counted_hc_img
+_hc_r3 = call(_hc_app, "GET", _hc_url + "&refresh=1")
+check("/api/image refresh=1 绕过服务端缓存重新读取",
+      _hc_r3.status == 200 and _ref_calls["n"] == 1 and _hc_r3.header("X-Image-Quality") == "full",
+      (_hc_r3.status, _ref_calls["n"], _hc_r3.header("X-Image-Quality")))
+
+print("\n== 视频播放 / Range 流式响应 / zstd 与引用消息修复 ==")
+from wxweb import decoder
+# 1. zstd ct=4 无字典前缀时（直接以 ZSTD_MAGIC 开头）也能正常解压
+try:
+    import zstandard as _zstd_mod
+    _zraw = _zstd_mod.ZstdCompressor().compress('<msg><videomsg playlength="18" md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/></msg>'.encode("utf-8"))
+    _zdec = decoder.ContentDecoder().text(_zraw, 4)
+    check("ContentDecoder 支持 ct=4 直接 ZSTD_MAGIC 解压", 'playlength="18"' in _zdec, _zdec)
+except ImportError:
+    pass
+
+# 2. (49, 57) 带 <refermsg> 应解码为引用消息而非红包
+_q_xml = "<msg><appmsg><title>回复内容</title><refermsg><type>1</type><displayname>张三</displayname><content>原消息</content></refermsg></appmsg></msg>"
+_q_dec = decoder.decode_content(_q_xml, decoder.type_value(49, 57))
+check("(49, 57) 带 refermsg 解码为 quote 而非 redpacket",
+      _q_dec["type"] == "quote" and _q_dec["text"] == "回复内容" and _q_dec["quote"]["name"] == "张三", _q_dec)
+
+# 3. _parse_range 边界测试
+check("_parse_range 正常区间", httpd._parse_range("bytes=0-9", 100) == (0, 9))
+check("_parse_range 开放结尾", httpd._parse_range("bytes=10-", 100) == (10, 99))
+check("_parse_range 后缀区间", httpd._parse_range("bytes=-15", 100) == (85, 99))
+check("_parse_range 超出总长自动截断 end", httpd._parse_range("bytes=90-500", 100) == (90, 99))
+check("_parse_range 越界返回 False", httpd._parse_range("bytes=100-120", 100) is False)
+check("_parse_range 非法格式返回 False", httpd._parse_range("bytes=abc", 100) is False)
+
+# 4. 视频文件定位与 /api/video（含 200 / 206 / 416 / thumb=1 / 401）
+_v_md5 = "11223344556677889900aabbccddeeff"
+_v_ts = 1737000000  # 2025-01
+_v_dir = os.path.join(_hl_dir, "msg", "video", "2025-01")
+os.makedirs(_v_dir, exist_ok=True)
+_fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"0123456789ABCDEF" * 20
+with open(os.path.join(_v_dir, _v_md5 + ".mp4"), "wb") as _f:
+    _f.write(_fake_mp4)
+with open(os.path.join(_v_dir, _v_md5 + "_thumb.jpg"), "wb") as _f:
+    _f.write(_sample_img)
+_v_refs = media.extract_video_refs('<msg><videomsg md5="%s" playlength="9"/></msg>' % _v_md5.upper())
+check("extract_video_refs 提取视频 MD5", _v_refs == [_v_md5], _v_refs)
+_v_hit = media.find_video_file(_hl_dir, _v_ts, _v_refs, thumb=False)
+_vt_hit = media.find_video_file(_hl_dir, _v_ts, _v_refs, thumb=True)
+check("find_video_file 定位 .mp4 和 _thumb.jpg",
+      bool(_v_hit and _v_hit.endswith(_v_md5 + ".mp4") and _vt_hit and _vt_hit.endswith(_v_md5 + "_thumb.jpg")),
+      (_v_hit, _vt_hit))
+
+_v_app = types.SimpleNamespace(
+    demo=True, demo_gate=False, cfg=types.SimpleNamespace(data={}), quiet=True,
+    queries=types.SimpleNamespace(
+        video=lambda u, mid, thumb=False: (_sample_img, "image/png") if thumb else (_v_hit, len(_fake_mp4), "video/mp4") if mid == "m:1" else None
+    ),
+    is_authenticated=lambda cookie: True,
+)
+_hv_200 = call(_v_app, "GET", "/api/video?username=u1&id=m:1")
+check("/api/video 完整请求 → 200 + Accept-Ranges",
+      _hv_200.status == 200 and _hv_200.header("Content-Type") == "video/mp4" and _hv_200.header("Accept-Ranges") == "bytes" and _hv_200.wfile.getvalue() == _fake_mp4,
+      (_hv_200.status, _hv_200.header("Content-Type"), _hv_200.header("Accept-Ranges")))
+_hv_206 = call(_v_app, "GET", "/api/video?username=u1&id=m:1", headers={"Range": "bytes=0-15"})
+check("/api/video Range 请求 → 206 + Content-Range",
+      _hv_206.status == 206 and _hv_206.header("Content-Range") == "bytes 0-15/%d" % len(_fake_mp4) and _hv_206.wfile.getvalue() == _fake_mp4[:16],
+      (_hv_206.status, _hv_206.header("Content-Range"), len(_hv_206.wfile.getvalue())))
+_hv_416 = call(_v_app, "GET", "/api/video?username=u1&id=m:1", headers={"Range": "bytes=9999-10000"})
+check("/api/video 越界 Range → 416", _hv_416.status == 416, _hv_416.status)
+_hv_th = call(_v_app, "GET", "/api/video?username=u1&id=m:1&thumb=1")
+check("/api/video thumb=1 返回封面图", _hv_th.status == 200 and _hv_th.wfile.getvalue() == _sample_img, _hv_th.status)
+_hv_404 = call(_v_app, "GET", "/api/video?username=u1&id=m:999")
+check("/api/video 不存在 → 404", _hv_404.status == 404, _hv_404.status)
+
+
+print("\n== 易用性与解码优化回归 ==")
+try:
+    import compression.zstd as _cz
+    _cz_plain = _cz.compress(b'<msg><appmsg><title>Stdlib Zstd Link</title><url>https://example.com</url></appmsg></msg>')
+    check("ContentDecoder 使用标准库 compression.zstd 解压 ct=4 明文帧",
+          "Stdlib Zstd Link" in decoder.ContentDecoder().text(_cz_plain, 4))
+    _cz_samples = [('<msg><appmsg><title>Doc %d</title><url>https://example.com/%d</url></appmsg></msg>' % (i, i)).encode("utf-8") for i in range(120)]
+    _cz_dict = _cz.train_dict(_cz_samples, 4096)
+    _cz_dc = _cz.compress(_cz_samples[0], zstd_dict=_cz_dict)
+    check("ContentDecoder 使用标准库 compression.zstd 解压字典帧",
+          "Doc 0" in decoder.ContentDecoder({1: _cz_dict.dict_content}).text(_cz_dc, 4))
+except ImportError:
+    pass
+
+_rp_dec = decoder.decode_content("<msg><appmsg><title>微信红包</title><wcpayinfo><paysubtype>1</paysubtype></wcpayinfo></appmsg></msg>", decoder.type_value(49, 57))
+check("(49, 57) 不带 refermsg 保持为 redpacket", _rp_dec["type"] == "redpacket", _rp_dec)
+_pat_dec = decoder.decode_content("<msg><appmsg><patMsg><records><record><template><![CDATA[${u1} 拍了拍 ${u2}]]></template></record></records></patMsg></appmsg></msg>", decoder.type_value(49, 62))
+check("(49, 62) patMsg 解码为 system", _pat_dec["type"] == "system" and "拍了拍" in _pat_dec["text"], _pat_dec)
+_ch_dec = decoder.decode_content("<msg><appmsg><finderFeed><nickname>某博主</nickname><desc>精彩短片</desc></finderFeed></appmsg></msg>", decoder.type_value(49, 51))
+check("(49, 51) channels 回退到 desc", _ch_dec["type"] == "channels" and "精彩短片" in _ch_dec["text"], _ch_dec)
+
+# 会话过滤（kind / has_more / 内置名称 / 隐藏 sessionholder）
+_c_all = q.conversations(limit=5)
+check("conversations 返回 has_more", _c_all["has_more"] is True and len(_c_all["items"]) == 5 and _c_all["total"] == 9, _c_all["total"])
+_c_grp = q.conversations(kind="group")
+check("conversations kind=group 只返回群聊", _c_grp["total"] == 1 and all(x["kind"] == "group" for x in _c_grp["items"]), _c_grp["items"])
+_c_off = q.conversations(kind="official")
+check("conversations kind=official 只返回公众号", _c_off["total"] == 1 and all(x["kind"] == "official" for x in _c_off["items"]), _c_off["items"])
+_c_fr = q.conversations(kind="friend")
+check("conversations kind=friend 排除群聊和公众号", _c_fr["total"] == 7 and all(x["kind"] not in ("group", "official") for x in _c_fr["items"]), _c_fr["total"])
+_c_chat = q.conversations(kind="chat")
+check("conversations kind=chat 排除公众号但保留好友和群聊", _c_chat["total"] == 8 and all(x["kind"] != "official" for x in _c_chat["items"]), _c_chat["total"])
+check("内置账号 filehelper 自动映射中文名", q.info("filehelper")["name"] == "文件传输助手", q.info("filehelper"))
+check("sessionholder 判定过滤内部占位会话",
+      query._is_holder_session("brandsessionholder") and query._is_holder_session("brandservicesessionholder") and not query._is_holder_session(ZH))
+
+# agents.build_prompt 支持 focus 会话限定
+_p_plain = agents.build_prompt("测试问题", "http://127.0.0.1:8797", "tok", "2026-12-29 00:00")
+_p_focus = agents.build_prompt("测试问题", "http://127.0.0.1:8797", "tok", "2026-12-29 00:00", focus={"username": ZH, "name": "张三"})
+check("build_prompt 默认不含限定会话块，传入 focus 时包含",
+      "用户已指定要查的会话" not in _p_plain and "用户已指定要查的会话" in _p_focus and ZH in _p_focus and "张三" in _p_focus)
 
 
 check("测试全程标准错误没有被留在重定向状态（否则报错信息会被吞掉）", sys.stderr is STDERR0, sys.stderr)

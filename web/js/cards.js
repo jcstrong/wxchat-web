@@ -113,12 +113,13 @@ function buildMessages(card) {
   st.newer = res.newer && res.newer.cursor ? { cursor: res.newer.cursor, has_more: ranged ? true : !!res.newer.has_more } : { has_more: false };
   const counts = {};
   st.msgs.forEach(m => { counts[m.type] = (counts[m.type] || 0) + 1; });
-  const chips = FILTERS.filter(f => f[0] === 'all' || counts[f[0]]).map(f =>
+  const chipItems = FILTERS.filter(f => f[0] === 'all' || counts[f[0]]);
+  const chips = chipItems.map(f =>
     `<button class="chip fchip${f[0] === 'all' ? ' on' : ''}" data-type="${f[0]}">${f[1]}<span class="cnt">${f[0] === 'all' ? st.msgs.length : counts[f[0]]}</span></button>`).join('');
   card.innerHTML = `
     <div class="card-hd">${avatarHtml(c.username, c.name, 'sm')}<div class="ch-t">${esc(c.name)}${c.is_group ? '<span class="c-badge">群聊</span>' : ''}<span class="ch-sub">${esc(res.range || '')}</span></div>${byTag(st.by)}</div>
     ${res.summary ? `<div class="sum">${ic('info')}<span><b>小结</b>${esc(res.summary)}</span></div>` : ''}
-    ${chips.length > 2 ? `<div class="filters">${chips}</div>` : ''}
+    ${chipItems.length > 2 ? `<div class="filters">${chips}</div>` : ''}
     <div class="twrap">${pager('older')}<div class="tl-host"></div>${pager('newer')}</div>
     <div class="card-ft"><button class="btn" data-act="open">${ic('chat')}在聊天记录中打开</button><span class="sp"></span><span class="hide-s cnt-line"></span></div>`;
   repaint(card);
@@ -268,13 +269,26 @@ function repaint(card, dir) {
   wrap.hidden = !msgs.length;
   if (dir === 'older' && scroller) scroller.scrollTop = s0 + (host.offsetHeight - h0);
   const line = card.querySelector('.cnt-line');
-  if (line) line.textContent = '已显示 ' + st.msgs.length + ' 条';
+  if (line) {
+    line.textContent = st.filter === 'all'
+      ? ('已显示 ' + st.msgs.length + ' 条')
+      : ('当前筛选 ' + msgs.length + ' / 共 ' + st.msgs.length + ' 条');
+  }
+  const fbar = card.querySelector('.filters');
+  if (fbar) {
+    const counts = {};
+    st.msgs.forEach(m => { counts[m.type] = (counts[m.type] || 0) + 1; });
+    const chipItems = FILTERS.filter(f => f[0] === 'all' || counts[f[0]]);
+    fbar.innerHTML = chipItems.map(f =>
+      `<button class="chip fchip${st.filter === f[0] ? ' on' : ''}" data-type="${f[0]}">${f[1]}<span class="cnt">${f[0] === 'all' ? st.msgs.length : counts[f[0]]}</span></button>`).join('');
+  }
   paintPager(card);
 }
 
 function optsOf(st) {
   const c = st.res.contact || {};
-  return { contact: c, group: !!c.is_group, me: st.hooks.me ? st.hooks.me() : '' };
+  const th = st.res.thread || {};
+  return { contact: c, group: !!c.is_group, me: st.hooks.me ? st.hooks.me() : '', q: th.q || '' };
 }
 
 // 还没有游标时（一句话答案、文件列表）：按起点位置取一页，顺便拿到两个方向的游标
@@ -363,7 +377,7 @@ async function onCardClick(e) {
   if (act === 'connect') return h.openSettings && h.openSettings('agent');
   if (act === 'settings') return h.openSettings && h.openSettings('data');
   const username = (st.res.thread && st.res.thread.username) || st.username;
-  if (act === 'open' && username) return h.openChat && h.openChat(username, {});
+  if (act === 'open' && username) return h.openChat && h.openChat(username, st.around != null ? { around_ts: st.around } : {});
   if (act === 'locate' && username) return h.openChat && h.openChat(username, { around_ts: Number(t.dataset.ts) });
   if (t.dataset.choice !== undefined && h.chose) {
     const id = t.dataset.choice;

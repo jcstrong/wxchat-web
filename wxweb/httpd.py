@@ -37,7 +37,7 @@ MIME = {
     ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".ico": "image/x-icon",
     ".json": "application/json; charset=utf-8", ".txt": "text/plain; charset=utf-8", ".woff2": "font/woff2", ".md": "text/plain; charset=utf-8",
 }
-CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+CSP = ("default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'; "
        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 ROUTES = []
 _AVATARS = {}
@@ -703,7 +703,7 @@ def h_agent_rotate(h, m, p):
 # ==================================================================== 聊天数据
 @route("GET", r"/api/conversations", "user")
 def h_conversations(h, m, p):
-    h._json(h.app.queries.conversations(q=p.get("q"), limit=_int(p.get("limit"), 100), offset=_int(p.get("offset"), 0)))
+    h._json(h.app.queries.conversations(q=p.get("q"), limit=_int(p.get("limit"), 100), offset=_int(p.get("offset"), 0), kind=p.get("kind") or None))
 
 
 @route("GET", r"/api/conversations/(.+)", "user")
@@ -796,36 +796,189 @@ def _cache_image(key, entry):
 
 @route("GET", r"/api/image", "user")
 def h_image(h, m, p):
+    global _IMAGES_BYTES
     username = p.get("username") or ""
     msg_id = p.get("id") or ""
     if not username or not msg_id:
         raise ApiError(400, "bad_request", "缺少 username 或 id")
     thumb = str(p.get("thumb") or "").lower() in ("1", "true")
+    refresh = str(p.get("refresh") or "").lower() in ("1", "true")
     key = (username, msg_id, thumb)
-    with _IMAGES_LOCK:
-        hit = _IMAGES.get(key)
-        if hit:
-            _IMAGES.move_to_end(key)
+    hit = None
+    if not refresh:
+        with _IMAGES_LOCK:
+            hit = _IMAGES.get(key)
+            if hit:
+                _IMAGES.move_to_end(key)
     if not hit or time.time() - hit[3] > 3600:
-        got = h.app.queries.image(username, msg_id, thumb=thumb)
+        got = h.app.queries.image(username, msg_id, thumb=thumb, with_quality=True)
         if not got:
             raise ApiError(404, "not_found", "没有找到图片")
-        hit = (got[0], got[1], hashlib.md5(got[0]).hexdigest(), time.time())
-        _cache_image(key, hit)
-    if (h.headers.get("If-None-Match") or "").strip("\"") == hit[2]:
+        if len(got) >= 3:
+            data, mime, quality = got[0], got[1], got[2] or ("thumb" if thumb else "full")
+        else:
+            data, mime = got[0], got[1]
+            quality = "thumb" if thumb else "full"
+        hit = (data, mime, hashlib.md5(data).hexdigest(), time.time(), quality)
+        is_thumb_fallback = (not thumb) and (quality == "thumb")
+        if is_thumb_fallback:
+            with _IMAGES_LOCK:
+                old = _IMAGES.pop(key, None)
+                if old:
+                    _IMAGES_BYTES -= len(old[0])
+        else:
+            _cache_image(key, hit)
+    quality = hit[4] if len(hit) >= 5 else ("thumb" if thumb else "full")
+    is_thumb_fallback = (not thumb) and (quality == "thumb")
+    if is_thumb_fallback:
+        cache_ctrl = "no-store"
+    elif thumb:
+        cache_ctrl = "private, max-age=86400"
+    else:
+        cache_ctrl = "private, no-cache"
+    if not is_thumb_fallback and (h.headers.get("If-None-Match") or "").strip("\"") == hit[2]:
         h.send_response(304)
         h.send_header("ETag", '"%s"' % hit[2])
-        h.send_header("Cache-Control", "private, max-age=86400")
+        h.send_header("Cache-Control", cache_ctrl)
+        h.send_header("X-Image-Quality", quality)
         h.end_headers()
         return
     h.send_response(200)
     h.send_header("Content-Type", hit[1])
     h.send_header("Content-Length", str(len(hit[0])))
-    h.send_header("Cache-Control", "private, max-age=86400")
+    h.send_header("Cache-Control", cache_ctrl)
+    h.send_header("X-Image-Quality", quality)
     h.send_header("ETag", '"%s"' % hit[2])
     h.end_headers()
     if h.command != "HEAD":
         h.wfile.write(hit[0])
+
+
+def _parse_range(header, total):
+    """解析单个 HTTP Range 头（bytes=start-end / bytes=start- / bytes=-suffix）。
+    返回 (start, end) 闭区间；头不存在返回 None；非法或越界返回 False。
+    """
+    if not header:
+        return None
+    s = header.strip()
+    if not s.lower().startswith("bytes="):
+        return False
+    spec = s[6:].strip()
+    if "," in spec or "-" not in spec:
+        return False
+    a, b = spec.split("-", 1)
+    a, b = a.strip(), b.strip()
+    try:
+        if not a and not b:
+            return False
+        if not a:
+            suf = int(b)
+            if suf <= 0:
+                return False
+            start = max(0, total - suf)
+            end = total - 1
+        elif not b:
+            start = int(a)
+            end = total - 1
+        else:
+            start, end = int(a), int(b)
+    except ValueError:
+        return False
+    if start < 0 or end < start or start >= total:
+        return False
+    return start, min(end, total - 1)
+
+
+@route("GET", r"/api/video", "user")
+def h_video(h, m, p):
+    username = p.get("username") or ""
+    msg_id = p.get("id") or ""
+    if not username or not msg_id:
+        raise ApiError(400, "bad_request", "缺少 username 或 id")
+    thumb = str(p.get("thumb") or "").lower() in ("1", "true")
+    if thumb:
+        key = ("vthumb", username, msg_id)
+        with _IMAGES_LOCK:
+            hit = _IMAGES.get(key)
+            if hit:
+                _IMAGES.move_to_end(key)
+        if not hit or time.time() - hit[3] > 3600:
+            got = h.app.queries.video(username, msg_id, thumb=True)
+            if not got:
+                raise ApiError(404, "not_found", "没有找到视频封面")
+            hit = (got[0], got[1], hashlib.md5(got[0]).hexdigest(), time.time())
+            _cache_image(key, hit)
+        if (h.headers.get("If-None-Match") or "").strip('"') == hit[2]:
+            h.send_response(304)
+            h.send_header("ETag", '"%s"' % hit[2])
+            h.send_header("Cache-Control", "private, max-age=86400")
+            h.end_headers()
+            return
+        h.send_response(200)
+        h.send_header("Content-Type", hit[1])
+        h.send_header("Content-Length", str(len(hit[0])))
+        h.send_header("Cache-Control", "private, max-age=86400")
+        h.send_header("ETag", '"%s"' % hit[2])
+        h.end_headers()
+        if h.command != "HEAD":
+            h.wfile.write(hit[0])
+        return
+
+    got = h.app.queries.video(username, msg_id, thumb=False)
+    if not got:
+        raise ApiError(404, "not_found", "没有找到视频文件")
+    path, total, mime = got
+    try:
+        st = os.stat(path)
+        etag = hashlib.md5(("%s:%d:%d" % (path, st.st_size, int(st.st_mtime))).encode("utf-8")).hexdigest()
+    except OSError:
+        raise ApiError(404, "not_found", "没有找到视频文件")
+
+    rng_hdr = h.headers.get("Range")
+    rng = _parse_range(rng_hdr, total)
+    if rng is False:
+        h.send_response(416)
+        h.send_header("Content-Range", "bytes */%d" % total)
+        h.send_header("Accept-Ranges", "bytes")
+        h.end_headers()
+        return
+
+    if rng is None and (h.headers.get("If-None-Match") or "").strip('"') == etag:
+        h.send_response(304)
+        h.send_header("ETag", '"%s"' % etag)
+        h.send_header("Cache-Control", "private, max-age=86400")
+        h.end_headers()
+        return
+
+    if rng is None:
+        start, end = 0, total - 1
+        h.send_response(200)
+    else:
+        start, end = rng
+        h.send_response(206)
+        h.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, total))
+
+    length = end - start + 1
+    h.send_header("Content-Type", mime)
+    h.send_header("Content-Length", str(length))
+    h.send_header("Accept-Ranges", "bytes")
+    h.send_header("Cache-Control", "private, max-age=86400")
+    h.send_header("ETag", '"%s"' % etag)
+    h.end_headers()
+    if h.command == "HEAD":
+        return
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            left = length
+            while left > 0:
+                chunk = f.read(min(65536, left))
+                if not chunk:
+                    break
+                h.wfile.write(chunk)
+                left -= len(chunk)
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        pass
 
 
 # ==================================================================== 提问
@@ -913,7 +1066,9 @@ def h_agent_next(h, m, p):
 def _poll_prompt(app, rec, token):
     from . import agents
 
-    return agents.build_prompt(rec["text"], app.base_url(), token, ts_to_str(now_ts(), "%Y-%m-%d %H:%M（星期%a）"), app.qm.hints(exclude=rec["id"]))
+    focus_u = (rec.get("context") or {}).get("username")
+    focus = app.queries.info(focus_u) if focus_u else None
+    return agents.build_prompt(rec["text"], app.base_url(), token, ts_to_str(now_ts(), "%Y-%m-%d %H:%M（星期%a）"), app.qm.hints(exclude=rec["id"]), focus=focus)
 
 
 @route("POST", r"/api/agent/answer", "agent")
